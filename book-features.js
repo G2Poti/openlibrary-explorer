@@ -19,7 +19,7 @@ import {
 } from './main.js';
 import {
     buildCard, resolveMissingCover, needsTranslation, shouldReplaceTitle, injectSkeletonScreen,
-    renderSavedCollection, initTranslationObserver, prefetchTrendingSynopses, syncCardTitles,
+    renderSavedCollection, initTranslationObserver, prefetchTrendingSynopses, clearHoverPrefetchCache, syncCardTitles,
     updateToggleAllBtnState, renderResults, updateSelectionBar, isMobileViewport,
     syncSettingsCategoriesForMode, collapseMobileSidebarIfOpen, updateSwipeHintVisibility,
     selectionMode, selectedKeys, collapseSidebarForSearch,
@@ -101,6 +101,7 @@ export const clearTranslationAndCoverCache = async (e) => {
     // stale synopses / trip breakers survive a "Clear Cache" reload.
     try { clearEnrichmentCaches(); } catch { /* best-effort cleanup */ }
     try { resetProviderCircuitBreakers(); } catch { /* best-effort cleanup */ }
+    try { clearHoverPrefetchCache(); } catch { /* best-effort cleanup */ }
 
     try {
         await localforage.removeItem('ole_translation_cache_v10');

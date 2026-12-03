@@ -613,6 +613,208 @@ export const prefetchTrendingSynopses = async (books) => {
 };
 const NO_SYNOPSIS_TEXT = 'No synopsis available for this work.';
 
+// ── Guarded Desktop Hover-to-Prefetch (Details Drawer) ──────────────────────
+// Quietly warms synopsis + Hardcover metadata when a mouse user pauses ≥300ms
+// on a book card, with strict guardrails so casual cursor sweeps, scrolling,
+// touch input, or busy Open Library queues never get clogged.
+const HOVER_PREFETCH_DWELL_MS = 300;
+const HOVER_PREFETCH_MAX_KEYS = 250;
+const hoverPrefetchedKeys = new Set();
+let hoverPrefetchTimer = null;
+let hoverPrefetchCard = null;
+let hoverPrefetchKey = null;
+let hoverPrefetchController = null;
+
+const rememberHoverPrefetchedKey = (key) => {
+    if (!key) return;
+    if (hoverPrefetchedKeys.size >= HOVER_PREFETCH_MAX_KEYS) {
+        const oldest = hoverPrefetchedKeys.values().next().value;
+        if (oldest !== undefined) hoverPrefetchedKeys.delete(oldest);
+    }
+    hoverPrefetchedKeys.add(key);
+};
+
+export const clearHoverPrefetchCache = () => {
+    cancelHoverPrefetch();
+    hoverPrefetchedKeys.clear();
+};
+
+const cancelHoverPrefetch = ({ preserveKey = null } = {}) => {
+    if (hoverPrefetchTimer) {
+        clearTimeout(hoverPrefetchTimer);
+        hoverPrefetchTimer = null;
+    }
+    hoverPrefetchCard = null;
+    if (hoverPrefetchController) {
+        // When the user clicks the exact card currently being prefetched, keep
+        // the in-flight request alive so openDetailsDrawer coalesces onto it
+        // instead of aborting a shared epInFlight/inFlightGetRequests promise.
+        if (preserveKey && hoverPrefetchKey === preserveKey) {
+            hoverPrefetchController = null;
+            hoverPrefetchKey = null;
+        } else {
+            try { hoverPrefetchController.abort(); } catch { }
+            hoverPrefetchController = null;
+            hoverPrefetchKey = null;
+        }
+    } else {
+        hoverPrefetchKey = null;
+    }
+};
+
+const prefetchBookDetailsOnHover = async (b, controller) => {
+    if (!b || !b.key || controller.signal.aborted) return;
+    const key = b.key;
+    const author = Array.isArray(b.author_name) ? b.author_name[0] : (b.author_name || '');
+    const authorForLookup = author && author !== 'Unknown Author' ? author : '';
+
+    // 1. Check what is already warm in RAM / doc / IndexedDB
+    let hasSynopsis = false;
+    const ramText = descriptionCache.get(key);
+    if ((ramText && ramText !== NO_SYNOPSIS_TEXT) || (b.description && b.description !== NO_SYNOPSIS_TEXT)) {
+        hasSynopsis = true;
+    } else {
+        const cachedMeta = await getCachedSynopsisMeta(key);
+        if (controller.signal.aborted) return;
+        if (cachedMeta && cachedMeta.desc && cachedMeta.desc !== NO_SYNOPSIS_TEXT) {
+            hasSynopsis = true;
+        }
+    }
+
+    const hcToken = getHardcoverApiToken();
+    const hasHcMeta = !hcToken
+        || !!(b.secondary_tags || b.secondary_rating)
+        || !!getCachedHardcoverEnrichment(b.title, authorForLookup);
+
+    if (hasSynopsis && hasHcMeta) {
+        rememberHoverPrefetchedKey(key);
+        return;
+    }
+
+    // 2. Hardcover enrichment (BYOK direct CORS — zero OL queue cost)
+    if (hcToken && !hasHcMeta) {
+        try {
+            const fetched = await fetchHardcoverEnrichment(b.title, authorForLookup, controller.signal);
+            if (controller.signal.aborted) return;
+            if (fetched && fetched.description && !hasSynopsis) {
+                cacheSynopsis(key, fetched.description, 'Hardcover');
+                hasSynopsis = true;
+            }
+        } catch { /* best-effort speculative prefetch */ }
+    }
+
+    if (controller.signal.aborted) return;
+
+    // 3. Google Books offload (BYOK only — zero OL queue cost)
+    if (!hasSynopsis && isExternalEnrichmentEnabled() && getGoogleBooksApiKey()) {
+        try {
+            const gb = await fetchGoogleBooksEnrichment(b.title, authorForLookup, controller.signal);
+            if (controller.signal.aborted) return;
+            if (gb && gb.description) {
+                cacheSynopsis(key, gb.description, 'Google Books');
+                hasSynopsis = true;
+            }
+        } catch { /* fall through to OL only if idle */ }
+    }
+
+    if (controller.signal.aborted) return;
+
+    // 4. Open Library fallback — ONLY for genuine OL works, ONLY when not blocked
+    // and ONLY when the OL request queue is completely idle so speculative hovers
+    // never compete with user searches, cover hydration, or translations.
+    if (!hasSynopsis && isOpenLibraryWorkKey(key) && !isApiBlocked && fetchOpenLibrary.isQueueIdle()) {
+        const workUrl = getWorkApiUrl(key);
+        if (workUrl) {
+            try {
+                const res = await fetchOpenLibrary(workUrl, {
+                    passType: 'work_detail',
+                    signal: controller.signal
+                });
+                if (controller.signal.aborted) return;
+                if (res && res.ok) {
+                    const workData = await res.json();
+                    if (controller.signal.aborted) return;
+                    let desc = '';
+                    if (workData && workData.description) {
+                        desc = typeof workData.description === 'string' ? workData.description : (workData.description.value || '');
+                    }
+                    if (!desc && workData && workData.notes) {
+                        desc = typeof workData.notes === 'string' ? workData.notes : (workData.notes.value || '');
+                    }
+                    if (desc) {
+                        cacheSynopsis(key, desc, 'Open Library');
+                    } else if (workData && (workData.title || workData.key)) {
+                        cacheSynopsis(key, NO_SYNOPSIS_TEXT);
+                    }
+                }
+            } catch { /* ignore aborted or transient errors on speculative hover */ }
+        }
+    }
+
+    if (!controller.signal.aborted) {
+        rememberHoverPrefetchedKey(key);
+    }
+};
+
+const bindCardHoverPrefetch = (rootEl, getBookFn, scopeFilter = null) => {
+    if (!rootEl) return;
+    rootEl.addEventListener('pointerover', (e) => {
+        if (e.pointerType !== 'mouse') return;
+        if (isScrollActive() || selectionMode) return;
+        if (DOM.detailsDrawer && DOM.detailsDrawer.open) return;
+        if (DOM.settingsPanel && DOM.settingsPanel.style.display !== 'none') return;
+        if (DOM.shortcutsModal && DOM.shortcutsModal.classList.contains('active')) return;
+        if (scopeFilter && !scopeFilter(e.target)) return;
+        // Skip hovering interactive sub-controls (heart button, tag pills)
+        if (e.target.closest('.library-btn, .tag, .tag-overflow')) return;
+
+        const card = e.target.closest('.book-card');
+        if (!card || !rootEl.contains(card)) return;
+        if (card === hoverPrefetchCard) return; // moving between children of the same card
+
+        cancelHoverPrefetch();
+        const key = card.dataset.key;
+        if (!key) return;
+
+        const b = getBookFn(key);
+        if (!b || !b.key) return;
+
+        // Fast-path skip if this work was already prefetched this session AND
+        // both synopsis and Hardcover meta (if configured) are warm.
+        const author = Array.isArray(b.author_name) ? b.author_name[0] : (b.author_name || '');
+        const hasRamDesc = descriptionCache.has(key) || (b.description && b.description !== NO_SYNOPSIS_TEXT);
+        const hcNeeded = !!getHardcoverApiToken()
+            && !(b.secondary_tags || b.secondary_rating)
+            && !getCachedHardcoverEnrichment(b.title, author !== 'Unknown Author' ? author : '');
+        if ((hasRamDesc && !hcNeeded) || (hoverPrefetchedKeys.has(key) && !hcNeeded)) return;
+
+        hoverPrefetchCard = card;
+        hoverPrefetchTimer = setTimeout(() => {
+            hoverPrefetchTimer = null;
+            if (hoverPrefetchCard !== card || !card.isConnected) return;
+            if (isScrollActive() || selectionMode) return;
+            if (DOM.detailsDrawer && DOM.detailsDrawer.open) return;
+
+            const controller = new AbortController();
+            hoverPrefetchController = controller;
+            hoverPrefetchKey = key;
+            prefetchBookDetailsOnHover(b, controller).finally(() => {
+                if (hoverPrefetchController === controller) {
+                    hoverPrefetchController = null;
+                    hoverPrefetchKey = null;
+                }
+            });
+        }, HOVER_PREFETCH_DWELL_MS);
+    }, { passive: true });
+
+    rootEl.addEventListener('pointerout', (e) => {
+        if (e.pointerType !== 'mouse' || !hoverPrefetchCard) return;
+        // Ignore transitions between child nodes inside the same hovered card
+        if (e.relatedTarget && hoverPrefetchCard.contains(e.relatedTarget)) return;
+        cancelHoverPrefetch();
+    }, { passive: true });
+};
+
 const formatEnrichedCount = (count) => {
     const n = Number(count) || 0;
     return n >= 1000 ? `${(n / 1000).toFixed(1).replace(/\.0$/, '')}k` : String(n);
@@ -719,6 +921,10 @@ export const openDetailsDrawer = async (b, finalAALang) => {
     const localDrawerController = new AbortController();
     drawerAbortController = localDrawerController;
 
+    // Hand off any in-flight hover prefetch for this exact book (keep it alive
+    // so openDetailsDrawer coalesces onto it), and abort prefetches for others.
+    cancelHoverPrefetch({ preserveKey: b.key });
+
     // Reset transient drawer UI BEFORE any await so a rapid open of another
     // book can never inherit the previous book's state or target URL.
     DOM.detailsTitle.textContent = b.title;
@@ -753,9 +959,17 @@ export const openDetailsDrawer = async (b, finalAALang) => {
     DOM.detailsOlBtn.disabled = !footerUrl;
     DOM.detailsOlBtn.onclick = footerUrl ? () => window.open(footerUrl, '_blank', 'noopener,noreferrer') : null;
 
-    // Cover: resolve from any provider, then paint through DOM properties only.
+    // Cover: resolve from active grid card or RAM memory cache first, preserving
+    // the exact CORS / referrerPolicy mode so the browser reuses its already-decoded
+    // cover instantaneously (0ms, 0 duplicate network requests).
     const escapedKey = b.key ? CSS.escape(b.key) : '';
-    const cardInGrid = escapedKey ? document.querySelector(`.book-card[data-key="${escapedKey}"]`) : null;
+    const activeGridRoot = (DOM.discoverDashboard && DOM.discoverDashboard.style.display !== 'none')
+        ? DOM.discoverDashboard
+        : DOM.grid;
+    const cardInGrid = escapedKey
+        ? ((activeGridRoot && activeGridRoot.querySelector(`.book-card[data-key="${escapedKey}"]`))
+            || document.querySelector(`.book-card[data-key="${escapedKey}"]`))
+        : null;
     const targetLang = getExplicitTargetLang();
     const isTransEnabled = DOM.translateToggle && DOM.translateToggle.checked;
     let drawerCoverId = b.cover_i || b.cover_edition_key || b.external_cover_url;
@@ -768,34 +982,45 @@ export const openDetailsDrawer = async (b, finalAALang) => {
         }
     }
     const cardImg = cardInGrid ? cardInGrid.querySelector('.book-cover') : null;
-    if (cardImg) {
-        const clonedImg = cardImg.cloneNode(true);
-        clonedImg.className = ''; // remove card classes
-        clonedImg.removeAttribute('crossorigin');
-        clonedImg.style.width = '100%';
-        clonedImg.style.height = '140px';
-        clonedImg.style.objectFit = 'cover';
-        clonedImg.style.borderRadius = '4px';
-        clonedImg.style.boxShadow = '0 4px 8px rgba(0,0,0,0.15)';
-        if (isExternalCoverUrl(drawerCoverId) || isExternalCoverUrl(clonedImg.dataset.coverId)) {
-            clonedImg.referrerPolicy = 'no-referrer';
+    const effectiveCoverId = (cardImg && cardImg.dataset.coverId) || drawerCoverId;
+    const memCoverUrl = effectiveCoverId ? getCoverFromMemory(effectiveCoverId) : null;
+    const cardLoadedSrc = (cardImg && (cardImg.currentSrc || cardImg.getAttribute('src'))) || '';
+    const resolvedDrawerSrc = memCoverUrl
+        || cardLoadedSrc
+        || (drawerCoverId ? getCoverUrl(drawerCoverId, 'M', false) : '');
+
+    if (resolvedDrawerSrc) {
+        // Only treat the cover as third-party non-CORS when its coverId itself is an
+        // external URL (not a numeric/OLID Open Library cover served via our CORS proxy).
+        const isExt = isExternalCoverUrl(effectiveCoverId);
+        const isLocalBlob = resolvedDrawerSrc.startsWith('blob:') || resolvedDrawerSrc.startsWith('data:');
+        const drawerImg = document.createElement('img');
+        drawerImg.alt = 'Cover Image';
+        drawerImg.loading = 'eager';
+        drawerImg.decoding = 'sync';
+        if (effectiveCoverId !== null && effectiveCoverId !== undefined && effectiveCoverId !== '') {
+            drawerImg.dataset.coverId = String(effectiveCoverId);
         }
-        DOM.detailsCoverContainer.replaceChildren(clonedImg);
-    } else {
-        const detailCoverUrl = drawerCoverId ? getCoverUrl(drawerCoverId, 'M', false) : '';
-        const img = createCoverImageEl(drawerCoverId, detailCoverUrl, {
-            isExternal: isExternalCoverUrl(drawerCoverId), className: ''
+        // Preserve CORS mode for OL/proxy covers so Chromium/Firefox reuse the
+        // exact memory/HTTP cache entry fetched by streamOneCover (removing
+        // crossorigin previously switched to no-cors and forced a full re-fetch).
+        if (isExt) {
+            drawerImg.referrerPolicy = 'no-referrer';
+        } else if (!isLocalBlob) {
+            drawerImg.crossOrigin = 'anonymous';
+        }
+        drawerImg.style.width = '100%';
+        drawerImg.style.height = '140px';
+        drawerImg.style.objectFit = 'cover';
+        drawerImg.style.borderRadius = '4px';
+        drawerImg.style.boxShadow = '0 4px 8px rgba(0,0,0,0.15)';
+        drawerImg.addEventListener('error', () => {
+            if (drawerImg.parentElement) setNoCoverInContainer(drawerImg.parentElement);
         });
-        if (img) {
-            img.style.width = '100%';
-            img.style.height = '140px';
-            img.style.objectFit = 'cover';
-            img.style.borderRadius = '4px';
-            img.style.boxShadow = '0 4px 8px rgba(0,0,0,0.15)';
-            DOM.detailsCoverContainer.replaceChildren(img);
-        } else {
-            setNoCoverInContainer(DOM.detailsCoverContainer);
-        }
+        drawerImg.src = resolvedDrawerSrc;
+        DOM.detailsCoverContainer.replaceChildren(drawerImg);
+    } else {
+        setNoCoverInContainer(DOM.detailsCoverContainer);
     }
     // Render subjects list
     DOM.detailsSubjects.innerHTML = '';
@@ -918,6 +1143,9 @@ export const openDetailsDrawer = async (b, finalAALang) => {
     if (!accessibleText && cachedMeta && cachedMeta.desc && cachedMeta.desc !== NO_SYNOPSIS_TEXT) {
         accessibleText = cachedMeta.desc;
         accessibleSource = cachedMeta.source || null;
+        renderSynopsis(accessibleText, accessibleSource);
+    } else if (accessibleText && !accessibleSource && cachedMeta && cachedMeta.source) {
+        accessibleSource = cachedMeta.source;
         renderSynopsis(accessibleText, accessibleSource);
     }
     const hasCachedSynopsis = !!accessibleText;
@@ -2751,6 +2979,19 @@ DOM.discoverDashboard.addEventListener('click', (e) => {
         return cachedTrendingBooks ? cachedTrendingBooks.find(item => item.key === key) : null;
     });
 });
+bindCardHoverPrefetch(DOM.grid, (key) => {
+    return currentViewMode === 'library'
+        ? library.find(item => item.key === key)
+        : allDisplayedDocs.find(item => item.key === key);
+});
+bindCardHoverPrefetch(
+    DOM.discoverDashboard,
+    (key) => (cachedTrendingBooks ? cachedTrendingBooks.find(item => item.key === key) : null),
+    (target) => {
+        const featuredGrid = document.getElementById('featuredClassicsGrid');
+        return !!(featuredGrid && featuredGrid.contains(target));
+    }
+);
 
 // Mobile: shorten inactive discover tab labels so flex-shrink can compress them
 // Active:   "Trending Books" / "Popular Genres"
@@ -4196,6 +4437,7 @@ export const syncDesktopStickyHeader = () => {
 };
 let railPopoverScrollRafId = 0;
 export const handleScrollState = () => {
+    cancelHoverPrefetch();
     if (!railPopoverScrollRafId && Object.values(railPopoverState).some(p => p.open)) {
         railPopoverScrollRafId = requestAnimationFrame(() => {
             railPopoverScrollRafId = 0;
