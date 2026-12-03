@@ -2,7 +2,7 @@
 // mentions it either imports it or is its owner. Catches bare reads/writes
 // (INPUT_IDS.forEach, `x = y` assignments) that the call-based audit misses.
 const fs = require('fs');
-const mods = ['main.js', 'book-features.js', 'app-ui.js', 'storage-cache.js', 'network-engine.js', 'utils.js', 'dom.js'];
+const mods = ['main.js', 'book-features.js', 'app-ui.js', 'storage-cache.js', 'network-engine.js', 'utils.js', 'dom.js', 'enrichment-providers.js'];
 const src = {};
 for (const f of mods) src[f] = fs.readFileSync(f, 'utf8');
 const strip = (s) => s.replace(/\/\/[^\n]*/g, '').replace(/\/\*[\s\S]*?\*\//g, '');

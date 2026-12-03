@@ -7985,3 +7985,301 @@ body.shortcuts-modal-open,
 body.shortcuts-modal-open main.results {
     overflow: hidden !important;
 }
+
+/* ---- Hybrid Backend / secondary provider UI (appended; existing rules untouched) ---- */
+
+/* Stylish pending cover placeholder (replaces broken-PNG flash while covers queue) */
+img.book-cover.cover-pending,
+img.cover-pending,
+.cover-loading-placeholder {
+    display: block;
+    width: 100%;
+    height: 100%;
+    min-height: 130px;
+    object-fit: cover;
+    border-radius: 4px;
+    border: 1px solid var(--border);
+    background: linear-gradient(
+        110deg,
+        var(--sidebar-bg) 25%,
+        var(--card-bg) 50%,
+        var(--sidebar-bg) 75%
+    );
+    background-size: 220% 100%;
+    animation: coverPendingShimmer 1.6s ease-in-out infinite;
+    color: transparent;
+    font-size: 0;
+}
+
+.shelf-covers img.cover-pending,
+.book-grid.list-view .cover-loading-placeholder,
+.book-grid.list-view img.cover-pending {
+    min-height: 0;
+}
+
+@keyframes coverPendingShimmer {
+    0% { background-position: 100% 0; }
+    100% { background-position: -100% 0; }
+}
+
+body.reduce-animations img.cover-pending,
+body.reduce-animations .cover-loading-placeholder {
+    animation: none !important;
+    background: var(--sidebar-bg);
+}
+
+@media (prefers-reduced-motion: reduce) {
+    img.cover-pending,
+    .cover-loading-placeholder {
+        animation: none !important;
+        background: var(--sidebar-bg);
+    }
+}
+
+.provider-select-row {
+    gap: 0.75rem;
+}
+
+.provider-select-row .settings-label {
+    white-space: nowrap;
+    flex-shrink: 0;
+}
+
+.provider-select {
+    flex: 0 1 178px;
+    min-width: 0;
+    width: 178px;
+    box-sizing: border-box;
+    padding: 6px 2rem 6px 10px;
+    font-family: inherit;
+    font-size: 0.8rem;
+    color: var(--text);
+    background-color: var(--input-bg);
+    background-repeat: no-repeat;
+    background-position: right 0.65rem center;
+    background-size: 14px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    outline: none;
+    transition: border-color 0.2s ease, box-shadow 0.2s ease;
+}
+
+.provider-field-block {
+    display: flex;
+    flex-direction: column;
+    gap: 0.4rem;
+}
+
+.provider-field-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+    min-height: 22px;
+}
+
+.provider-status-pill {
+    font-size: 0.66rem;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    padding: 2px 7px;
+    border-radius: 999px;
+    color: #16a34a;
+    background: rgba(22, 163, 74, 0.12);
+    border: 1px solid rgba(22, 163, 74, 0.35);
+    white-space: nowrap;
+}
+
+[data-theme="dark"] .provider-status-pill {
+    color: #4ade80;
+    background: rgba(74, 222, 128, 0.12);
+    border-color: rgba(74, 222, 128, 0.3);
+}
+
+.provider-status-pill.is-warn {
+    color: #d97706;
+    background: rgba(217, 119, 6, 0.12);
+    border-color: rgba(217, 119, 6, 0.35);
+}
+
+[data-theme="dark"] .provider-status-pill.is-warn {
+    color: #fbbf24;
+}
+
+.provider-status-pill.is-error {
+    color: #dc2626;
+    background: rgba(220, 38, 38, 0.12);
+    border-color: rgba(220, 38, 38, 0.35);
+}
+
+[data-theme="dark"] .provider-status-pill.is-error {
+    color: #f87171;
+}
+
+.provider-key-input {
+    width: 100%;
+    box-sizing: border-box;
+    padding: 7px 10px;
+    font-family: inherit;
+    font-size: 0.8rem;
+    color: var(--text);
+    background-color: var(--input-bg);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    outline: none;
+    transition: border-color 0.2s ease, box-shadow 0.2s ease;
+}
+
+.provider-select:focus,
+.provider-key-input:focus {
+    border-color: var(--btn-bg);
+    box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.15);
+}
+
+.provider-usage-bar {
+    display: flex;
+    flex-direction: column;
+    gap: 0.25rem;
+    padding-top: 0.1rem;
+}
+
+.provider-usage-meta {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    font-size: 0.72rem;
+    color: var(--text);
+    opacity: 0.72;
+    font-variant-numeric: tabular-nums;
+}
+
+.provider-usage-track {
+    width: 100%;
+    height: 5px;
+    border-radius: 999px;
+    background: var(--sidebar-bg);
+    border: 1px solid var(--border);
+    overflow: hidden;
+}
+
+.provider-usage-fill {
+    height: 100%;
+    width: 0%;
+    border-radius: 999px;
+    background: var(--btn-bg);
+    transition: width 0.25s ease, background-color 0.25s ease;
+}
+
+.provider-usage-fill.is-warn {
+    background: #f59e0b;
+}
+
+.provider-usage-fill.is-danger {
+    background: #ef4444;
+}
+
+.provider-privacy-note {
+    font-size: 0.72rem;
+    line-height: 1.45;
+    color: var(--text);
+    opacity: 0.75;
+    padding: 6px 8px;
+    border-left: 3px solid var(--btn-bg);
+    border-radius: 4px;
+    background: var(--sidebar-bg);
+}
+
+.details-enriched-meta {
+    display: flex;
+    flex-direction: column;
+    gap: 0.6rem;
+}
+
+.enriched-meta-group {
+    display: flex;
+    flex-direction: column;
+    gap: 0.35rem;
+}
+
+.enriched-meta-label {
+    font-size: 0.72rem;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--text);
+    opacity: 0.6;
+}
+
+.enriched-pills-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.35rem;
+}
+
+.enriched-pill {
+    display: inline-flex;
+    align-items: center;
+    padding: 3px 9px;
+    font-size: 0.76rem;
+    font-weight: 600;
+    line-height: 1.3;
+    color: var(--text);
+    background: var(--sidebar-bg);
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    cursor: pointer;
+    transition: border-color 0.2s ease, background-color 0.2s ease;
+}
+
+.enriched-pill:hover {
+    border-color: var(--btn-bg);
+}
+
+.enriched-pill-genre {
+    border-color: rgba(37, 99, 235, 0.4);
+}
+
+.enriched-pill-mood {
+    border-color: rgba(168, 85, 247, 0.45);
+}
+
+.enriched-pill-warning {
+    border-color: rgba(239, 68, 68, 0.45);
+    color: #ef4444;
+}
+
+[data-theme="dark"] .enriched-pill-warning {
+    color: #f87171;
+}
+
+.provider-source-badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 7px;
+    font-size: 0.68rem;
+    font-weight: 700;
+    letter-spacing: 0.03em;
+    text-transform: uppercase;
+    color: var(--text);
+    opacity: 0.65;
+    background: var(--sidebar-bg);
+    border: 1px solid var(--border);
+    border-radius: 999px;
+}
+
+.provider-fallback-notice {
+    font-size: 0.8rem;
+    line-height: 1.45;
+    color: var(--text);
+    background: var(--sidebar-bg);
+    border-left: 3px solid var(--btn-bg);
+    border-radius: 4px;
+    padding: 8px 10px;
+    margin: 0.5rem 0;
+}
+
+.ol-only-filter-disabled {
+    opacity: 0.45;
+    pointer-events: none;
+}

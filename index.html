@@ -364,14 +364,75 @@
                     </div>
                 </div>
 
+                <div class="settings-category" id="categoryHybridProviders">
+                    <div class="settings-category-title">Hybrid &amp; Providers</div>
+                    <div class="settings-row provider-select-row" title="Choose the primary search backend used to find books. Hybrid uses Open Library first and automatically falls back if Open Library fails or enters cooldown.">
+                        <span class="settings-label">Search Backend</span>
+                        <select id="searchProviderSelect" class="provider-select">
+                            <option value="hybrid">Hybrid</option>
+                            <option value="openlibrary">Open Library Only</option>
+                            <option value="hardcover">Hardcover (Token)</option>
+                            <option value="googlebooks">Google Books (Key)</option>
+                        </select>
+                    </div>
+                    <div class="settings-row" title="Offload missing covers and synopses using configured secondary providers (Google Books / Hardcover) to keep Open Library's queue clear.">
+                        <span class="settings-label">External Enrichment</span>
+                        <label class="theme-switch" for="enrichmentToggle">
+                            <input type="checkbox" id="enrichmentToggle" checked>
+                            <div class="slider url-slider"></div>
+                        </label>
+                    </div>
+                    <div class="settings-row" title="Batch-resolve localized book titles via Wikidata SPARQL (up to 35 books per request) without extra Open Library calls.">
+                        <span class="settings-label">Wikidata Translation</span>
+                        <label class="theme-switch" for="wikidataTransToggle">
+                            <input type="checkbox" id="wikidataTransToggle" checked>
+                            <div class="slider url-slider"></div>
+                        </label>
+                    </div>
+                    <div class="provider-field-block" title="Free Google Books API key (~1,000 requests/day): enables missing-cover rescue, synopsis offload, and resilient search fallback.">
+                        <div class="provider-field-header">
+                            <label class="settings-label" for="gbooksKeyInput">Google Books API Key</label>
+                            <span id="gbooksStatusPill" class="provider-status-pill" style="display: none;">Connected</span>
+                        </div>
+                        <input type="password" id="gbooksKeyInput" class="provider-key-input" placeholder="Paste Google Books API key..." autocomplete="off" spellcheck="false">
+                        <div id="gbooksUsageBar" class="provider-usage-bar" style="display: none;" title="Estimated daily Google Books API requests sent from this browser (resets at midnight; free tier is ~1,000 req/day).">
+                            <div class="provider-usage-meta">
+                                <span>Daily Quota</span>
+                                <span id="gbooksUsageLabel">0 / 1,000 today</span>
+                            </div>
+                            <div class="provider-usage-track">
+                                <div id="gbooksUsageFill" class="provider-usage-fill" style="width: 0%;"></div>
+                            </div>
+                        </div>
+                    </div>
+                    <div class="provider-field-block" title="Optional personal Hardcover Bearer token: adds Genres, Moods, Content Warnings, community ratings, missing covers, and Hardcover search mode.">
+                        <div class="provider-field-header">
+                            <label class="settings-label" for="hardcoverTokenInput">Hardcover API Token</label>
+                            <span id="hardcoverStatusPill" class="provider-status-pill" style="display: none;">Connected</span>
+                        </div>
+                        <input type="password" id="hardcoverTokenInput" class="provider-key-input" placeholder="Paste Hardcover Bearer token..." autocomplete="off" spellcheck="false">
+                        <div id="hardcoverUsageBar" class="provider-usage-bar" style="display: none;" title="Rolling per-minute Hardcover GraphQL rate usage (reads live X-RateLimit headers returned by Hardcover).">
+                            <div class="provider-usage-meta">
+                                <span>Rate Limit</span>
+                                <span id="hardcoverUsageLabel">0 / 60 req/min</span>
+                            </div>
+                            <div class="provider-usage-track">
+                                <div id="hardcoverUsageFill" class="provider-usage-fill" style="width: 0%;"></div>
+                            </div>
+                        </div>
+                    </div>
+                    <div class="provider-privacy-note">Stored locally in your browser only; never exported in backups or URLs. Direct browser CORS—never proxied.</div>
+                    <button id="clearProviderKeysBtn" type="button" class="settings-reset-btn settings-danger-btn" title="Delete locally stored Google Books API key and Hardcover Bearer token.">Clear API Keys / Tokens</button>
+                </div>
+
                 <div class="settings-category" id="categoryAdvancedReset">
                     <div class="settings-category-title">Reset to Default</div>
                     <button id="resetSettingsBtn" type="button" class="settings-reset-btn" title="Reset all application settings and preferences to their original defaults">Reset to Default</button>
                 </div>
             </div>
         </div>
-        <div class="settings-version-banner" id="settingsVersionBanner" title="Open Library Explorer v1.8f">
-            v1.8f
+        <div class="settings-version-banner" id="settingsVersionBanner" title="Open Library Explorer v1.9">
+            v1.9
         </div>
     </div>
     <!-- Mobile Alternative Layout only: multi-select action bar pinned below the
@@ -857,6 +918,7 @@
                     <h3 class="details-section-title-label">Subjects</h3>
                     <div id="detailsSubjects" class="tags-list"></div>
                 </div>
+                <div id="detailsEnrichedMeta" class="details-section details-enriched-meta" style="display: none;"></div>
             </div>
             <div class="details-drawer-footer">
                 <button id="detailsLibraryBtn" class="primary-btn"

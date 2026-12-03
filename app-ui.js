@@ -23,18 +23,27 @@ import {
     fetchWorkEditions, pickBestEdition, isValidEditionForWork, isValidSubtitle, isDuplicateTitle,
     resolvedTitlesInActivePass, activeSort, activeMinStar, activeMinRCount, currentTotalHidden,
     modifyTagFilter, showStageToast, createLibraryDoc, updateLibraryBadge, normalizeForCompare,
-    lastFetchLimit, refreshBookTitleToken
+    lastFetchLimit, refreshBookTitleToken, titleOnlyNeedsCoverKeys
 } from './book-features.js';
 import {
     translationCoverCache, getCoverUrl, getCoverFromMemory, isCleanLibrarySubjectsEnabled,
     toCleanSubjectTitleCase, descriptionCache,
-    getCachedSynopsis, cacheSynopsis, getWorkApiUrl, translationCache, translationPromiseCache,
+    getCachedSynopsis, getCachedSynopsisMeta, cacheSynopsis, getWorkApiUrl,
+    translationCache, translationPromiseCache,
     setTranslationCache, saveTranslationCache, translationGenerationToken, isSynopsisCleanupEnabled,
     cleanSynopsis, rememberCoverInMemory, rememberCoverNegative, cacheCoverInBackground,
-    isLibraryWork, safeStorage, syncLibraryKeySet, translationQueue, fetchCoverDataUrl,
-    setStorageProxyUrl, resetCoverHydration
+    isExternalCoverUrl, isLibraryWork, safeStorage, syncLibraryKeySet, translationQueue,
+    fetchCoverDataUrl, setStorageProxyUrl, resetCoverHydration
 } from './storage-cache.js';
 import { fetchOpenLibrary, apiTelemetry, isApiBlocked } from './network-engine.js';
+import {
+    getSearchProviderSetting, setSearchProviderSetting,
+    isExternalEnrichmentEnabled, setExternalEnrichmentEnabled,
+    isWikidataTranslationEnabled, setWikidataTranslationEnabled,
+    getGoogleBooksApiKey, getHardcoverApiToken, isOpenLibraryWorkKey, sanitizeExternalHttpsUrl,
+    getCachedHardcoverEnrichment, fetchGoogleBooksEnrichment, fetchHardcoverEnrichment,
+    getProviderRateUsageSnapshot
+} from './enrichment-providers.js';
 export const getGridRowCapacity = (cardWidth) => {
     // Character budget for one tag row. The divisor (7px/char) and the width
     // offset (150px for cover + padding + gap) are deliberately conservative:
@@ -174,8 +183,43 @@ export const refreshGridCardTags = () => {
     });
 };
 export const resolvingCoverKeys = new Set();
+// Cover images are always painted through DOM properties — an external URL
+// coming from a provider must never be interpolated into innerHTML.
+const setNoCoverInContainer = (containerEl) => {
+    if (!containerEl) return;
+    containerEl.replaceChildren();
+    const noCover = document.createElement('div');
+    noCover.className = 'no-cover';
+    noCover.textContent = 'No Cover';
+    containerEl.appendChild(noCover);
+};
+const createCoverImageEl = (coverId, coverUrl, { isExternal = false, className = 'book-cover' } = {}) => {
+    if (!coverUrl) return null;
+    const img = document.createElement('img');
+    if (className) img.className = className;
+    img.alt = 'Cover';
+    img.loading = 'lazy';
+    img.decoding = 'async';
+    if (coverId !== null && coverId !== undefined && coverId !== '') img.dataset.coverId = String(coverId);
+    // Third-party covers (Google Books / Hardcover) don't send CORS headers:
+    // no crossOrigin, and suppress Referer. OL covers keep the normal path.
+    if (isExternal) img.referrerPolicy = 'no-referrer';
+    const showNoCover = () => {
+        if (img.parentElement) setNoCoverInContainer(img.parentElement);
+    };
+    img.addEventListener('error', showNoCover);
+    img.addEventListener('load', () => {
+        if (img.naturalWidth <= 1 && img.naturalHeight <= 1) {
+            showNoCover();
+        } else {
+            img.classList.add('cover-fresh');
+        }
+    });
+    img.src = coverUrl;
+    return img;
+};
 export const resolveMissingCover = async (b, cardEl) => {
-    if (!b || (!b.key && !b.title) || b.cover_i || b.cover_edition_key) return;
+    if (!b || (!b.key && !b.title) || b.cover_i || b.cover_edition_key || b.external_cover_url) return;
     const targetLang = getExplicitTargetLang();
     if (targetLang && isTranslateCoversEnabled() && b.key) {
         const cacheKey = `${b.key}_${targetLang}`;
@@ -189,19 +233,60 @@ export const resolveMissingCover = async (b, cardEl) => {
     if (!key || resolvingCoverKeys.has(key)) return;
     resolvingCoverKeys.add(key);
 
-    try {
-        let workUrl = '';
-        if (key.startsWith('/works/') || key.startsWith('/books/')) {
-            workUrl = `https://openlibrary.org${key}.json`;
-        } else if (key.startsWith('OL') && key.endsWith('W')) {
-            workUrl = `https://openlibrary.org/works/${key}.json`;
-        } else if (key.startsWith('OL') && key.endsWith('M')) {
-            workUrl = `https://openlibrary.org/books/${key}.json`;
-        }
-        if (!workUrl) return;
+    let resolvedCover = false;
+    const containerFor = () => cardEl
+        ? cardEl.querySelector('.cover-container')
+        : (key ? document.querySelector(`.book-card[data-key="${CSS.escape(key)}"] .cover-container`) : null);
 
+    const paintExternalResolvedCover = (safeUrl) => {
+        b.external_cover_url = safeUrl;
+        const savedBook = library.find(item => item.key === key);
+        if (savedBook) {
+            savedBook.external_cover_url = safeUrl;
+            localforage.setItem('ole_bookmarks', library).catch(() => {});
+        }
+        const containerEl = containerFor();
+        if (containerEl) containerEl.replaceChildren(createCoverImageEl(safeUrl, safeUrl, { isExternal: true }));
+        resolvedCover = true;
+    };
+
+    try {
+        // Zero-cost path 0: Open Library borrowable Internet Archive scan cover.
+        if (typeof b.lending_identifier_s === 'string' && /^[A-Za-z0-9._-]+$/.test(b.lending_identifier_s.trim())) {
+            const iaUrl = `https://archive.org/services/img/${encodeURIComponent(b.lending_identifier_s.trim())}`;
+            paintExternalResolvedCover(iaUrl);
+            return;
+        }
+
+        // Zero-OL-cost path 1: configured Google Books key supplies missing covers directly.
+        if (b.source !== 'googlebooks' && isExternalEnrichmentEnabled() && getGoogleBooksApiKey()) {
+            try {
+                const gb = await fetchGoogleBooksEnrichment(b.title, b.author_name?.[0]);
+                const safeUrl = gb?.coverUrl ? sanitizeExternalHttpsUrl(gb.coverUrl) : null;
+                if (safeUrl) {
+                    paintExternalResolvedCover(safeUrl);
+                    return;
+                }
+            } catch { /* fall through */ }
+        }
+
+        // Zero-OL-cost path 2: configured Hardcover token rescues covers Google Books / OL lacked.
+        if (b.source !== 'hardcover' && isExternalEnrichmentEnabled() && getHardcoverApiToken()) {
+            try {
+                const hc = await fetchHardcoverEnrichment(b.title, b.author_name?.[0]);
+                const safeUrl = hc?.coverUrl ? sanitizeExternalHttpsUrl(hc.coverUrl) : null;
+                if (safeUrl) {
+                    paintExternalResolvedCover(safeUrl);
+                    return;
+                }
+            } catch { /* fall through to Open Library */ }
+        }
+
+        // Open Library is the fallback spine only for genuine OL work/book keys.
+        if (!isOpenLibraryWorkKey(key) || isApiBlocked) return;
+        const workUrl = `https://openlibrary.org${key}.json`;
         const res = await fetchOpenLibrary(workUrl, { passType: 'work_detail' });
-        if (!res.ok) return;
+        if (!res || !res.ok) return;
         const data = await res.json();
         let foundCoverId = null;
         let foundEditionKey = null;
@@ -220,23 +305,85 @@ export const resolveMissingCover = async (b, cardEl) => {
             if (savedBook) {
                 if (foundCoverId) savedBook.cover_i = foundCoverId;
                 if (foundEditionKey) savedBook.cover_edition_key = foundEditionKey;
-                localforage.setItem('ole_bookmarks', library).catch(console.error);
+                localforage.setItem('ole_bookmarks', library).catch(() => {});
             }
 
             const cleanEd = foundEditionKey ? String(foundEditionKey).replace(/^\/books\//, '') : null;
             const targetCoverId = foundCoverId || cleanEd;
             const targetCoverUrl = getCoverUrl(targetCoverId, 'M', false);
-
-            const containerEl = cardEl ? cardEl.querySelector('.cover-container') : document.querySelector(`.book-card[data-key="${CSS.escape(key)}"] .cover-container`);
+            const containerEl = containerFor();
             if (containerEl && targetCoverUrl) {
-                containerEl.innerHTML = `<img src="${targetCoverUrl}" data-cover-id="${targetCoverId}" class="book-cover" alt="Cover Image" loading="lazy" decoding="async" onerror="this.onerror=null; this.parentElement.innerHTML='<div class=\\'no-cover\\'>No Cover</div>';" onload="if(this.naturalWidth<=1){this.onerror=null;this.parentElement.innerHTML='<div class=\\'no-cover\\'>No Cover</div>';}else{this.classList.add('cover-fresh')}">`;
+                containerEl.replaceChildren(createCoverImageEl(targetCoverId, targetCoverUrl));
+                resolvedCover = true;
             }
+            return;
+        }
+
+        // Last OL fallback for previously saved library works whose cover lives
+        // only on an edition (e.g. Internet Archive `ocaid` scans); fresh search
+        // results already carry `lending_identifier_s` directly from search.json.
+        if (key.startsWith('/works/') && isLibraryWork(key) && !isApiBlocked) {
+            try {
+                const edRes = await fetchOpenLibrary(`https://openlibrary.org${key}/editions.json?limit=5`, { passType: 'work_detail' });
+                if (edRes && edRes.ok) {
+                    const edData = await edRes.json();
+                    const entries = Array.isArray(edData && edData.entries) ? edData.entries : [];
+                    const withCover = entries.find(e => e && Array.isArray(e.covers) && e.covers.some(c => c > 0));
+                    if (withCover) {
+                        const cid = withCover.covers.find(c => c > 0);
+                        b.cover_i = cid;
+                        const savedBook = library.find(item => item.key === key);
+                        if (savedBook) {
+                            savedBook.cover_i = cid;
+                            localforage.setItem('ole_bookmarks', library).catch(() => {});
+                        }
+                        const targetCoverUrl = getCoverUrl(cid, 'M', false);
+                        const containerEl = containerFor();
+                        if (containerEl && targetCoverUrl) {
+                            containerEl.replaceChildren(createCoverImageEl(cid, targetCoverUrl));
+                            resolvedCover = true;
+                        }
+                        return;
+                    }
+                    const withOcaid = entries.find(e => e && typeof e.ocaid === 'string' && /^[A-Za-z0-9._-]+$/.test(e.ocaid.trim()));
+                    if (withOcaid) {
+                        const iaUrl = `https://archive.org/services/img/${encodeURIComponent(withOcaid.ocaid.trim())}`;
+                        paintExternalResolvedCover(iaUrl);
+                    }
+                }
+            } catch { /* best-effort only */ }
         }
     } catch (err) {
         console.warn('Could not resolve cover for', key, err);
     } finally {
         resolvingCoverKeys.delete(key);
+        if (!resolvedCover) {
+            const containerEl = containerFor();
+            if (containerEl && containerEl.querySelector('.cover-loading-placeholder')) {
+                setNoCoverInContainer(containerEl);
+            }
+        }
     }
+};
+
+// One shared observer keeps cover hydration bounded to the viewport. Building
+// 50+ cards must not fire 50+ enrichment lookups at once.
+const pendingCoverCardMap = new WeakMap();
+let sharedCoverObserver = null;
+const getSharedCoverObserver = () => {
+    if (sharedCoverObserver) return sharedCoverObserver;
+    if (typeof IntersectionObserver === 'undefined') return null;
+    sharedCoverObserver = new IntersectionObserver((entries, observer) => {
+        for (const entry of entries) {
+            if (!entry.isIntersecting) continue;
+            const card = entry.target;
+            observer.unobserve(card);
+            const book = pendingCoverCardMap.get(card);
+            pendingCoverCardMap.delete(card);
+            if (book) resolveMissingCover(book, card);
+        }
+    }, { root: null, rootMargin: '250px', threshold: 0.01 });
+    return sharedCoverObserver;
 };
 export const buildCard = (b, isEditionsSort, filterLangAA) => {
     const card = document.createElement('div');
@@ -244,7 +391,7 @@ export const buildCard = (b, isEditionsSort, filterLangAA) => {
     if (b.key) card.setAttribute('data-key', b.key);
     const targetLang = getExplicitTargetLang();
     const isTransEnabled = DOM.translateToggle && DOM.translateToggle.checked;
-    let coverId = b.cover_i || b.cover_edition_key;
+    let coverId = b.cover_i || b.cover_edition_key || b.external_cover_url;
     if (isTransEnabled && targetLang && isTranslateCoversEnabled() && b.key) {
         const cacheKey = `${b.key}_${targetLang}`;
         if (translationCoverCache.has(cacheKey)) {
@@ -255,19 +402,44 @@ export const buildCard = (b, isEditionsSort, filterLangAA) => {
             }
         }
     }
+    const coverIdAttr = escapeHTML(String(coverId));
     const cachedCover = coverId ? getCoverFromMemory(coverId) : null;
     let cover;
+    const canResolveCover = !coverId && (
+        (isExternalEnrichmentEnabled() && (
+            (b.source !== 'googlebooks' && !!getGoogleBooksApiKey())
+            || (b.source !== 'hardcover' && !!getHardcoverApiToken())
+        ))
+        || (isOpenLibraryWorkKey(b.key) && !isApiBlocked)
+    );
     if (cachedCover) {
-        // Memory hit: instant, no sequencer needed.
-        cover = `<img src="${cachedCover}" data-cover-id="${coverId}" class="book-cover" alt="Cover Image" loading="lazy" decoding="async" onerror="this.onerror=null; this.parentElement.innerHTML='<div class=\\'no-cover\\'>No Cover</div>';">`;
+        // Memory hit: instant, no sequencer needed. Every interpolated value
+        // is escaped — cover URLs may originate from a third-party provider.
+        cover = `<img src="${escapeHTML(String(cachedCover))}" data-cover-id="${coverIdAttr}" class="book-cover" alt="Cover Image" loading="lazy" decoding="async" onerror="this.onerror=null; this.parentElement.innerHTML='<div class=\\'no-cover\\'>No Cover</div>';">`;
+    } else if (coverId && isExternalCoverUrl(coverId)) {
+        // External covers are rendered directly: no crossorigin attribute and
+        // no Referer leak. escapeHTML guarantees no attribute injection.
+        const externalCoverUrl = escapeHTML(String(coverId));
+        cover = `<img src="${externalCoverUrl}" data-cover-id="${coverIdAttr}" class="book-cover" alt="Cover Image" loading="lazy" decoding="async" referrerpolicy="no-referrer" onerror="this.onerror=null; this.parentElement.innerHTML='<div class=\\'no-cover\\'>No Cover</div>';">`;
     } else if (coverId) {
-        // No src yet — keep alt empty until assigned so Chromium never shows a broken-image icon while queued.
-        cover = `<img class="book-cover cover-pending" data-cover-id="${coverId}" alt="" decoding="async">`;
+        // Transparent 1x1 GIF + empty alt prevents Chromium from flashing a broken-PNG
+        // icon while the progressive cover pipeline streams images in reading order.
+        cover = `<img class="book-cover cover-pending" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" data-cover-id="${coverIdAttr}" alt="" decoding="async">`;
     } else {
-        cover = `<div class="no-cover">No Cover</div>`;
+        cover = canResolveCover
+            ? `<div class="cover-loading-placeholder" aria-hidden="true"></div>`
+            : `<div class="no-cover">No Cover</div>`;
     }
-    if (!coverId && b.key) {
-        resolveMissingCover(b, card);
+    if (canResolveCover) {
+        const coverObserver = getSharedCoverObserver();
+        if (coverObserver) {
+            // Defer enrichment until the card is near the viewport so a
+            // 50-card grid never fans out into 50 simultaneous lookups.
+            pendingCoverCardMap.set(card, b);
+            coverObserver.observe(card);
+        } else {
+            resolveMissingCover(b, card);
+        }
     }
     const author = b.author_name ? b.author_name[0] : 'Unknown Author';
     const year = b.first_publish_year || 'N/A';
@@ -363,16 +535,20 @@ export const injectSkeletonScreen = (isLoadMore = false, count = null) => {
     }
     DOM.grid.appendChild(fragment);
 };
-export const renderSynopsis = (rawDesc) => {
+export const renderSynopsis = (rawDesc, sourceLabel = null) => {
     if (!DOM.detailsDescription) return;
+    const hasSource = typeof sourceLabel === 'string' && sourceLabel.trim().length > 0;
+    const badge = hasSource ? `<div class="synopsis-source-badge">Source: ${escapeHTML(sourceLabel)}</div>` : '';
     if (!rawDesc || rawDesc === 'No synopsis available for this work.') {
-        DOM.detailsDescription.innerHTML = '<span style="opacity: 0.6; font-style: italic;">No synopsis available for this work.</span>';
+        DOM.detailsDescription.innerHTML = '<span style="opacity: 0.6; font-style: italic;">No synopsis available for this work.</span>' + badge;
         return;
     }
     if (isSynopsisCleanupEnabled()) {
-        DOM.detailsDescription.innerHTML = cleanSynopsis(rawDesc);
+        // cleanSynopsis appends the provider attribution badge itself.
+        DOM.detailsDescription.innerHTML = cleanSynopsis(rawDesc, sourceLabel);
     } else {
         DOM.detailsDescription.textContent = rawDesc;
+        if (badge) DOM.detailsDescription.insertAdjacentHTML('beforeend', badge);
     }
 };
 
@@ -384,10 +560,25 @@ export const prefetchTrendingSynopses = async (books) => {
     // Covers, title translations and user searches always go first.
     setTimeout(async () => {
         for (const b of books.slice(0, 8)) {
-            if (isApiBlocked) break;
             if (!b.key || descriptionCache.has(b.key)) continue;
             const cached = await getCachedSynopsis(b.key);
             if (cached) continue;
+
+            // A configured Google Books key offloads work_detail synopses away
+            // from Open Library's shared queue — zero OL rate-limit cost.
+            if (isExternalEnrichmentEnabled() && getGoogleBooksApiKey()) {
+                try {
+                    const res = await fetchGoogleBooksEnrichment(b.title, b.author_name?.[0]);
+                    if (res?.description) {
+                        cacheSynopsis(b.key, res.description, 'Google Books');
+                        await new Promise(r => setTimeout(r, 600));
+                        continue;
+                    }
+                } catch { /* fall through to Open Library */ }
+            }
+
+            // Non-OL docs (/gb/..., /hc/...) must never hit OL search/work URLs.
+            if (!isOpenLibraryWorkKey(b.key) || isApiBlocked) continue;
             const workUrl = getWorkApiUrl(b.key);
             if (!workUrl) continue;
             // Yield until nothing else needs the API (covers/translations/searches)
@@ -408,7 +599,7 @@ export const prefetchTrendingSynopses = async (books) => {
                         desc = typeof workData.notes === 'string' ? workData.notes : (workData.notes.value || '');
                     }
                     if (desc) {
-                        cacheSynopsis(b.key, desc);
+                        cacheSynopsis(b.key, desc, 'Open Library');
                     } else if (workData && (workData.title || workData.key)) {
                         cacheSynopsis(b.key, 'No synopsis available for this work.');
                     }
@@ -420,66 +611,191 @@ export const prefetchTrendingSynopses = async (books) => {
         }
     }, 3000);
 };
+const NO_SYNOPSIS_TEXT = 'No synopsis available for this work.';
+
+const formatEnrichedCount = (count) => {
+    const n = Number(count) || 0;
+    return n >= 1000 ? `${(n / 1000).toFixed(1).replace(/\.0$/, '')}k` : String(n);
+};
+
+const renderDrawerRating = (book, secondary = null) => {
+    if (!DOM.detailsRating || !book) return;
+    const sec = (secondary && Number.isFinite(Number(secondary.average))) ? secondary : (book.secondary_rating || null);
+    const olAvg = book.ratings_average ? Number(book.ratings_average) : null;
+    const olCount = Number(book.ratings_count) || 0;
+    const secAvg = sec && sec.average != null && sec.average !== '' ? Number(sec.average) : null;
+    const secCount = sec ? (sec.count != null ? sec.count : (sec.usersCount || sec.ratingsCount || 0)) : 0;
+    const secSource = (sec && sec.source) ? sec.source : 'Hardcover';
+    const format = (avg, count, source) => {
+        const score = Number.isFinite(Number(avg)) ? Number(avg).toFixed(1) : String(avg);
+        const suffix = Number(count) > 0 ? ` (${formatEnrichedCount(count)} ${source})` : (source ? ` (${source})` : '');
+        return `★ ${score}${suffix}`;
+    };
+    const parts = [];
+    if (Number.isFinite(olAvg) && secSource !== 'Open Library') parts.push(format(olAvg, olCount, 'OL'));
+    if (Number.isFinite(secAvg)) parts.push(format(secAvg, secCount, secSource));
+    DOM.detailsRating.textContent = parts.length ? parts.join(' · ')
+        : (Number.isFinite(olAvg) ? format(olAvg, olCount, 'OL') : 'No rating');
+};
+
+const normalizeHardcoverInfo = (raw) => {
+    if (!raw) return null;
+    const nested = raw.secondary_rating || null;
+    const rating = raw.rating != null ? raw.rating : (nested && nested.average);
+    return {
+        genres: Array.isArray(raw.genres) ? raw.genres : [],
+        moods: Array.isArray(raw.moods) ? raw.moods : [],
+        contentWarnings: Array.isArray(raw.contentWarnings) ? raw.contentWarnings
+            : (Array.isArray(raw.warnings) ? raw.warnings : []),
+        rating: rating != null && rating !== '' && Number.isFinite(Number(rating)) ? Number(rating) : null,
+        ratingsCount: raw.ratingsCount || null,
+        usersCount: raw.usersCount || (nested && nested.count) || null,
+        source: raw.source || 'Hardcover',
+        description: raw.description || null
+    };
+};
+
+const renderEnrichedDrawerMeta = (book, enriched) => {
+    if (!DOM.detailsEnrichedMeta || !enriched) return;
+    const groups = [
+        ['genres', 'Genres', 'enriched-pill-genre'],
+        ['moods', 'Moods', 'enriched-pill-mood'],
+        ['contentWarnings', 'Content Warnings', 'enriched-pill-warning']
+    ];
+    const frag = document.createDocumentFragment();
+    let any = false;
+    for (const [field, label, pillClass] of groups) {
+        const values = Array.isArray(enriched[field]) ? enriched[field] : [];
+        if (values.length === 0) continue;
+        any = true;
+        const group = document.createElement('div');
+        group.className = 'enriched-meta-group';
+        const heading = document.createElement('span');
+        heading.className = 'enriched-meta-label';
+        heading.textContent = label;
+        group.appendChild(heading);
+        for (const value of values.slice(0, 8)) {
+            const tag = String(value || '').trim();
+            if (!tag) continue;
+            const pill = document.createElement('button');
+            pill.type = 'button';
+            pill.className = `enriched-pill ${pillClass}`;
+            pill.textContent = tag;
+            if (field !== 'contentWarnings') {
+                pill.addEventListener('click', (e) => {
+                    e.stopPropagation();
+                    closeDetailsDrawer();
+                    if (currentViewMode === 'library' && DOM.viewSavedBtn) DOM.viewSavedBtn.click();
+                    watchInputs.forEach(input => { input.value = ''; });
+                    tagManagerExc.clear(); tagManagerInc.clear();
+                    DOM.sort.value = 'relevance';
+                    DOM.sortNote.style.display = 'none';
+                    tagManagerInc.addTag(tag);
+                    checkInputs();
+                    performSearch(false);
+                });
+            }
+            group.appendChild(pill);
+        }
+        frag.appendChild(group);
+    }
+    if (any) {
+        DOM.detailsEnrichedMeta.replaceChildren(frag);
+        DOM.detailsEnrichedMeta.style.display = '';
+    }
+    renderDrawerRating(book, enriched);
+};
+
 export let currentDrawerWorkKey = null;
 let drawerAbortController = null;
 export const openDetailsDrawer = async (b, finalAALang) => {
+    if (!b || !DOM.detailsDrawer) return;
     if (drawerAbortController) {
         drawerAbortController.abort();
         drawerAbortController = null;
     }
+    const author = b.author_name ? b.author_name[0] : 'Unknown Author';
+    currentDrawerWorkKey = b.key;
     const localDrawerController = new AbortController();
     drawerAbortController = localDrawerController;
-    // Populate simple local metadata immediately
+
+    // Reset transient drawer UI BEFORE any await so a rapid open of another
+    // book can never inherit the previous book's state or target URL.
     DOM.detailsTitle.textContent = b.title;
-    const author = b.author_name ? b.author_name[0] : 'Unknown Author';
     DOM.detailsAuthor.textContent = `by ${author}`;
     DOM.detailsYear.textContent = `Published: ${b.first_publish_year || 'N/A'}`;
-    const ratingCount = b.ratings_count ? `(${b.ratings_count})` : '';
-    DOM.detailsRating.textContent = b.ratings_average ? `★ ${parseFloat(b.ratings_average).toFixed(1)} ${ratingCount}` : 'No rating';
+    DOM.detailsDescription.innerHTML = '<div class="details-spinner"></div>';
+    DOM.detailsEnrichedMeta.innerHTML = '';
+    DOM.detailsEnrichedMeta.style.display = 'none';
+    DOM.detailsRating.textContent = b.ratings_average
+        ? `★ ${parseFloat(b.ratings_average).toFixed(1)} ${b.ratings_count ? `(${b.ratings_count})` : ''}`
+        : 'No rating';
     // Configure Anna's Archive hyperlink with current default metadata
     const aaQuery = encodeURIComponent(`${b.title}${author !== 'Unknown Author' ? ' ' + author : ''}`);
     DOM.detailsDownloadLink.href = `${ANNA_ARCHIVE_URL}/search?index=&page=1&sort=&ext=epub&lang=${finalAALang}&display=&q=${aaQuery}`;
-    // Configure OpenLibrary footer button detailsOlBtn
-    const urlPath = b.cover_edition_key ? `/books/${b.cover_edition_key}` : b.key;
-    const olUrl = `https://openlibrary.org${urlPath}`;
+    // Footer button: external sources use their own canonical page; OL works
+    // use openlibrary.org. Never build an OL URL for a /gb/... or /hc/... doc.
+    let footerUrl = null;
+    let footerLabel = 'View on OpenLibrary';
+    if (b.source && b.source !== 'openlibrary' && b.external_url) {
+        const safeExternalUrl = sanitizeExternalHttpsUrl(b.external_url);
+        if (safeExternalUrl) {
+            footerUrl = safeExternalUrl;
+            footerLabel = b.source === 'hardcover' ? 'View on Hardcover' : 'View on Google Books';
+        }
+    } else if (isOpenLibraryWorkKey(b.key)) {
+        footerUrl = `https://openlibrary.org${b.key}`;
+    }
     const newOlBtn = DOM.detailsOlBtn.cloneNode(true);
     DOM.detailsOlBtn.parentNode.replaceChild(newOlBtn, DOM.detailsOlBtn);
     DOM.detailsOlBtn = newOlBtn;
-    DOM.detailsOlBtn.addEventListener('click', () => {
-        window.open(olUrl, '_blank', 'noopener,noreferrer');
-    });
+    DOM.detailsOlBtn.textContent = footerLabel;
+    DOM.detailsOlBtn.disabled = !footerUrl;
+    DOM.detailsOlBtn.onclick = footerUrl ? () => window.open(footerUrl, '_blank', 'noopener,noreferrer') : null;
+
+    // Cover: resolve from any provider, then paint through DOM properties only.
     const escapedKey = b.key ? CSS.escape(b.key) : '';
     const cardInGrid = escapedKey ? document.querySelector(`.book-card[data-key="${escapedKey}"]`) : null;
+    const targetLang = getExplicitTargetLang();
+    const isTransEnabled = DOM.translateToggle && DOM.translateToggle.checked;
+    let drawerCoverId = b.cover_i || b.cover_edition_key || b.external_cover_url;
+    if (isTransEnabled && targetLang && isTranslateCoversEnabled() && isOpenLibraryWorkKey(b.key)) {
+        const cacheKey = `${b.key}_${targetLang}`;
+        if (translationCoverCache.has(cacheKey)) {
+            apiTelemetry.recordCacheHit('ram', 'cover');
+            const cov = translationCoverCache.get(cacheKey);
+            if (cov && cov.cover_i && cov.cover_i > 0) drawerCoverId = cov.cover_i;
+        }
+    }
     const cardImg = cardInGrid ? cardInGrid.querySelector('.book-cover') : null;
     if (cardImg) {
-        DOM.detailsCoverContainer.innerHTML = '';
         const clonedImg = cardImg.cloneNode(true);
         clonedImg.className = ''; // remove card classes
+        clonedImg.removeAttribute('crossorigin');
         clonedImg.style.width = '100%';
         clonedImg.style.height = '140px';
         clonedImg.style.objectFit = 'cover';
         clonedImg.style.borderRadius = '4px';
         clonedImg.style.boxShadow = '0 4px 8px rgba(0,0,0,0.15)';
-        DOM.detailsCoverContainer.appendChild(clonedImg);
-    } else {
-        const targetLang = getExplicitTargetLang();
-        const isTransEnabled = DOM.translateToggle && DOM.translateToggle.checked;
-        let drawerCoverId = b.cover_i;
-        let drawerCoverEdition = b.cover_edition_key;
-        if (isTransEnabled && targetLang && isTranslateCoversEnabled() && b.key) {
-            const cacheKey = `${b.key}_${targetLang}`;
-            if (translationCoverCache.has(cacheKey)) {
-                apiTelemetry.recordCacheHit('ram', 'cover');
-                const cov = translationCoverCache.get(cacheKey);
-                if (cov && cov.cover_i && cov.cover_i > 0) drawerCoverId = cov.cover_i;
-            }
+        if (isExternalCoverUrl(drawerCoverId) || isExternalCoverUrl(clonedImg.dataset.coverId)) {
+            clonedImg.referrerPolicy = 'no-referrer';
         }
-        const cleanEdition = drawerCoverEdition ? String(drawerCoverEdition).replace(/^\/books\//, '') : null;
-        const targetDrawerCoverId = drawerCoverId || cleanEdition;
-        const detailCoverUrl = getCoverUrl(targetDrawerCoverId, 'M', false);
-        DOM.detailsCoverContainer.innerHTML = detailCoverUrl
-            ? `<img src="${detailCoverUrl}" alt="Cover Image" decoding="async" style="width:100%; height:140px; object-fit:cover; border-radius:4px; box-shadow:0 4px 8px rgba(0,0,0,0.15);" onerror="this.onerror=null; this.parentElement.innerHTML='<div class=\\'no-cover\\'>No Cover</div>';" onload="if(this.naturalWidth<=1){this.onerror=null;this.parentElement.innerHTML='<div class=\\'no-cover\\'>No Cover</div>';}">`
-            : `<div class="no-cover">No Cover</div>`;
+        DOM.detailsCoverContainer.replaceChildren(clonedImg);
+    } else {
+        const detailCoverUrl = drawerCoverId ? getCoverUrl(drawerCoverId, 'M', false) : '';
+        const img = createCoverImageEl(drawerCoverId, detailCoverUrl, {
+            isExternal: isExternalCoverUrl(drawerCoverId), className: ''
+        });
+        if (img) {
+            img.style.width = '100%';
+            img.style.height = '140px';
+            img.style.objectFit = 'cover';
+            img.style.borderRadius = '4px';
+            img.style.boxShadow = '0 4px 8px rgba(0,0,0,0.15)';
+            DOM.detailsCoverContainer.replaceChildren(img);
+        } else {
+            setNoCoverInContainer(DOM.detailsCoverContainer);
+        }
     }
     // Render subjects list
     DOM.detailsSubjects.innerHTML = '';
@@ -563,78 +879,165 @@ export const openDetailsDrawer = async (b, finalAALang) => {
         }
         updateToggleAllBtnState();
     });
-    currentDrawerWorkKey = b.key;
-    // Show loading spinner for description
-    DOM.detailsDescription.innerHTML = '<div class="details-spinner"></div>';
     // Open the drawer as a native modal: inert page, focus containment in the
     // top layer, Esc/back-gesture dismissal, and focus restored to the card.
     if (!DOM.detailsDrawer.open) DOM.detailsDrawer.showModal();
     DOM.detailsDrawer.offsetHeight; // Force reflow
     DOM.detailsDrawer.classList.add('active');
-    // Description already fetched before? Show it immediately and skip the work
-    // JSON round-trip on re-open (title/AA-link are already canonical from the
-    // first open).
-    if (descriptionCache.has(b.key)) {
-        renderSynopsis(descriptionCache.get(b.key));
-        return;
+
+    const authorForLookup = author !== 'Unknown Author' ? author : '';
+    const cacheKey = `${b.key}_${targetLang}`;
+
+    // RAM / book-doc synopsis paints immediately (zero spinner wait) but does
+    // NOT return early — Hardcover genres/moods/rating still need to load.
+    let accessibleText = null;
+    let accessibleSource = null;
+    const ramText = descriptionCache.get(b.key);
+    if (ramText && ramText !== NO_SYNOPSIS_TEXT) {
+        accessibleText = ramText;
+    } else if (b.description && b.description !== NO_SYNOPSIS_TEXT) {
+        accessibleText = b.description;
+        accessibleSource = b.source === 'hardcover' ? 'Hardcover'
+            : (b.source === 'googlebooks' ? 'Google Books' : null);
     }
-    const persistedSynopsis = await getCachedSynopsis(b.key);
+    if (accessibleText) renderSynopsis(accessibleText, accessibleSource);
+
+    // Instant secondary metadata (already present on a Hardcover/GB doc or in
+    // the bounded enrichment RAM cache from a previous search).
+    const cachedHcRaw = (b.secondary_tags || b.secondary_rating)
+        ? b
+        : getCachedHardcoverEnrichment(b.title, authorForLookup);
+    let hcInfo = normalizeHardcoverInfo(cachedHcRaw);
+    if (hcInfo) renderEnrichedDrawerMeta(b, hcInfo);
+
+    // Persisted synopsis: a negative sentinel is intentionally NOT a hit —
+    // a BYOK key/token may have been configured after the negative cache was
+    // written, so enrichment must still be allowed to run below.
+    const cachedMeta = await getCachedSynopsisMeta(b.key);
     if (currentDrawerWorkKey !== b.key) return;
-    if (persistedSynopsis) {
-        renderSynopsis(persistedSynopsis);
+    if (!accessibleText && cachedMeta && cachedMeta.desc && cachedMeta.desc !== NO_SYNOPSIS_TEXT) {
+        accessibleText = cachedMeta.desc;
+        accessibleSource = cachedMeta.source || null;
+        renderSynopsis(accessibleText, accessibleSource);
+    }
+    const hasCachedSynopsis = !!accessibleText;
+
+    // Hardcover enrichment is independent of synopsis caching: fetch it even
+    // when a synopsis was already rendered above.
+    if (getHardcoverApiToken() && !hcInfo) {
+        try {
+            const fetched = await fetchHardcoverEnrichment(b.title, authorForLookup, localDrawerController.signal);
+            if (currentDrawerWorkKey !== b.key) return;
+            if (fetched) {
+                hcInfo = normalizeHardcoverInfo(fetched);
+                b.secondary_tags = {
+                    genres: hcInfo.genres, moods: hcInfo.moods, warnings: hcInfo.contentWarnings
+                };
+                b.secondary_rating = Number.isFinite(hcInfo.rating)
+                    ? { average: hcInfo.rating, count: hcInfo.usersCount || hcInfo.ratingsCount || 0, source: 'Hardcover' }
+                    : null;
+                renderEnrichedDrawerMeta(b, hcInfo);
+            }
+        } catch { /* best-effort external enrichment */ }
+    }
+
+    let descriptionResolved = false;
+    // 1. Hardcover description (token configured).
+    if (hcInfo && hcInfo.description && !hasCachedSynopsis) {
+        cacheSynopsis(b.key, hcInfo.description, 'Hardcover');
+        if (currentDrawerWorkKey !== b.key) return;
+        renderSynopsis(hcInfo.description, 'Hardcover');
+        descriptionResolved = true;
+    }
+    // 2. Google Books offload (key configured; no keyless background calls).
+    if (!hasCachedSynopsis && !descriptionResolved && isExternalEnrichmentEnabled() && getGoogleBooksApiKey()) {
+        try {
+            const gb = await fetchGoogleBooksEnrichment(b.title, authorForLookup, localDrawerController.signal);
+            if (currentDrawerWorkKey !== b.key) return;
+            if (gb?.description) {
+                cacheSynopsis(b.key, gb.description, 'Google Books');
+                if (currentDrawerWorkKey !== b.key) return;
+                renderSynopsis(gb.description, 'Google Books');
+                descriptionResolved = true;
+            }
+            if (Number.isFinite(Number(gb?.rating)) && !hasCachedSynopsis) {
+                renderDrawerRating(b, {
+                    average: gb.rating, count: gb.ratingsCount || 0, source: 'Google Books'
+                });
+            }
+        } catch { /* fall through to Open Library */ }
+    }
+
+    // 3. Open Library fallback — only for genuine OL keys, and only when a
+    // description is still missing or an explicit-language title lookup remains.
+    const cacheTitleKey = `${b.key}_${targetLang}`;
+    const needsOlTitle = isTransEnabled && targetLang && isOpenLibraryWorkKey(b.key)
+        && !translationCache.has(cacheTitleKey);
+    const needsOlDescription = !hasCachedSynopsis && !descriptionResolved && isOpenLibraryWorkKey(b.key);
+    if (!needsOlTitle && !needsOlDescription) {
+        if (!hasCachedSynopsis && !descriptionResolved && currentDrawerWorkKey === b.key) {
+            const span = document.createElement('span');
+            span.style.opacity = '0.6';
+            span.style.fontStyle = 'italic';
+            span.textContent = NO_SYNOPSIS_TEXT;
+            DOM.detailsDescription.replaceChildren(span);
+        }
         return;
     }
-    // Fetch Work details (for description) at high priority
-    const workUrl = getWorkApiUrl(b.key);
-    const isTransEnabled = DOM.translateToggle && DOM.translateToggle.checked;
-    const targetLang = getExplicitTargetLang();
+
+    let workData = null;
     try {
-        const workData = workUrl
-            ? await fetchOpenLibrary(workUrl, { priority: 'high', passType: 'work_detail', signal: localDrawerController.signal }).then(r => r.ok ? r.json() : null)
-            : null;
+        const workUrl = getWorkApiUrl(b.key) || `https://openlibrary.org${b.key}.json`;
+        // Drawer requests are user-initiated — they jump the queue AHEAD of
+        // background traffic.
+        const res = await fetchOpenLibrary(workUrl, {
+            priority: 'high', passType: 'work_detail', signal: localDrawerController.signal
+        });
         if (currentDrawerWorkKey !== b.key) return;
-        const cacheKey = `${b.key}_${targetLang}`;
+        if (res && res.ok) workData = await res.json();
+    } catch { /* handled by the no-synopsis fallback below */ }
+    if (currentDrawerWorkKey !== b.key) return;
+
+    if (needsOlTitle) {
         let canonicalTitle = (workData && workData.title) ? workData.title : b.title;
-        if (isTransEnabled && targetLang) {
-            if (translationCache.has(cacheKey)) {
-                apiTelemetry.recordCacheHit('ram', 'title');
-                canonicalTitle = translationCache.get(cacheKey);
-            } else {
-                try {
-                    const entries = await fetchWorkEditions(b.key, targetLang, b.edition_count, localDrawerController.signal, 'high');
-                    if (currentDrawerWorkKey !== b.key) return;
-                    if (Array.isArray(entries)) {
-                        const validEditions = entries.filter(entry => {
-                            if (!entry.languages) return false;
-                            if (!isValidEditionForWork(entry, b.key)) return false;
-                            return entry.languages.some(lang => {
-                                const code = lang.key ? lang.key.replace('/languages/', '').toLowerCase() : '';
-                                return editionLangMatches(code, targetLang);
-                            });
+        if (translationCache.has(cacheTitleKey)) {
+            apiTelemetry.recordCacheHit('ram', 'title');
+            canonicalTitle = translationCache.get(cacheTitleKey);
+        } else {
+            try {
+                const entries = await fetchWorkEditions(b.key, targetLang, b.edition_count, localDrawerController.signal, 'high');
+                if (currentDrawerWorkKey !== b.key) return;
+                if (Array.isArray(entries)) {
+                    const validEditions = entries.filter(entry => {
+                        if (!entry.languages) return false;
+                        if (!isValidEditionForWork(entry, b.key)) return false;
+                        return entry.languages.some(lang => {
+                            const code = lang.key ? lang.key.replace('/languages/', '').toLowerCase() : '';
+                            return editionLangMatches(code, targetLang);
                         });
-                        const matchingEdition = pickBestEdition(validEditions, b.author_name, b.original_title || b.title, isTranslateCoversEnabled(), targetLang);
-                        if (matchingEdition && matchingEdition.title) {
-                            const validSub = isValidSubtitle(matchingEdition.subtitle, b.author_name, matchingEdition.title) ? matchingEdition.subtitle : '';
-                            const fullTitle = matchingEdition.title + (validSub ? `: ${validSub.trim()}` : '');
-                            if (shouldReplaceTitle(b.title, fullTitle) && !isDuplicateTitle(fullTitle, b.key, targetLang)) {
-                                canonicalTitle = fullTitle;
-                                setTranslationCache(cacheKey, fullTitle, matchingEdition.localizedCoverId, matchingEdition.key);
-                                saveTranslationCache();
-                                if (isTranslateCoversEnabled() && matchingEdition.localizedCoverId) {
-                                    b.cover_i = matchingEdition.localizedCoverId;
-                                    updateCardCoverInGrid(b.key, matchingEdition.localizedCoverId, matchingEdition.key);
-                                }
-                            } else {
-                                setTranslationCache(cacheKey, b.title, matchingEdition.localizedCoverId, matchingEdition.key, true);
-                                saveTranslationCache();
+                    });
+                    const matchingEdition = pickBestEdition(validEditions, b.author_name, b.original_title || b.title, isTranslateCoversEnabled(), targetLang);
+                    if (matchingEdition && matchingEdition.title) {
+                        const validSub = isValidSubtitle(matchingEdition.subtitle, b.author_name, matchingEdition.title) ? matchingEdition.subtitle : '';
+                        const fullTitle = matchingEdition.title + (validSub ? `: ${validSub.trim()}` : '');
+                        if (shouldReplaceTitle(b.title, fullTitle) && !isDuplicateTitle(fullTitle, b.key, targetLang)) {
+                            canonicalTitle = fullTitle;
+                            setTranslationCache(cacheTitleKey, fullTitle, matchingEdition.localizedCoverId, matchingEdition.key);
+                            saveTranslationCache();
+                            if (isTranslateCoversEnabled() && matchingEdition.localizedCoverId) {
+                                b.cover_i = matchingEdition.localizedCoverId;
+                                updateCardCoverInGrid(b.key, matchingEdition.localizedCoverId, matchingEdition.key);
                             }
                         } else {
-                            setTranslationCache(cacheKey, canonicalTitle, null, null, true);
+                            setTranslationCache(cacheTitleKey, b.title, matchingEdition.localizedCoverId, matchingEdition.key, true);
                             saveTranslationCache();
                         }
+                    } else {
+                        setTranslationCache(cacheTitleKey, canonicalTitle);
+                        saveTranslationCache();
                     }
-                } catch { }
-            }
+                }
+            } catch { /* translation is best-effort */ }
         }
         if (currentDrawerWorkKey !== b.key) return;
         DOM.detailsTitle.textContent = canonicalTitle;
@@ -649,32 +1052,36 @@ export const openDetailsDrawer = async (b, finalAALang) => {
             b.title = canonicalTitle;
             refreshBookTitleToken(b);
         }
-        // Update Anna's Archive hyperlink with the canonical English title
+        // Update Anna's Archive hyperlink with the canonical localized title
         const cleanAAQuery = encodeURIComponent(`${canonicalTitle}${author !== 'Unknown Author' ? ' ' + author : ''}`);
         DOM.detailsDownloadLink.href = `${ANNA_ARCHIVE_URL}/search?index=&page=1&sort=&ext=epub&lang=${finalAALang}&display=&q=${cleanAAQuery}`;
+    }
 
+    if (workData && !hasCachedSynopsis && !descriptionResolved) {
         let desc = '';
-        if (workData) {
-            if (workData.description) {
-                desc = typeof workData.description === 'string' ? workData.description : (workData.description.value || '');
-            }
-            if (!desc && workData.notes) {
-                desc = typeof workData.notes === 'string' ? workData.notes : (workData.notes.value || '');
-            }
+        if (workData.description) {
+            desc = typeof workData.description === 'string' ? workData.description : (workData.description.value || '');
+        }
+        if (!desc && workData.notes) {
+            desc = typeof workData.notes === 'string' ? workData.notes : (workData.notes.value || '');
         }
         if (desc) {
-            cacheSynopsis(b.key, desc);
-            renderSynopsis(desc);
-        } else if (workData && (workData.title || workData.key)) {
-            const noDesc = 'No synopsis available for this work.';
-            cacheSynopsis(b.key, noDesc);
-            renderSynopsis(noDesc);
-        } else {
-            DOM.detailsDescription.innerHTML = '<span style="opacity: 0.6; font-style: italic;">Failed to load description. Please check your connection or try again.</span>';
+            cacheSynopsis(b.key, desc, 'Open Library');
+            if (currentDrawerWorkKey !== b.key) return;
+            renderSynopsis(desc, 'Open Library');
+            return;
         }
-    } catch (err) {
-        if (err && err.name === 'AbortError') return;
-        DOM.detailsDescription.innerHTML = '<span style="opacity: 0.6; font-style: italic;">Failed to load description. Please visit OpenLibrary directly.</span>';
+    }
+    if (!hasCachedSynopsis && !descriptionResolved && currentDrawerWorkKey === b.key) {
+        const span = document.createElement('span');
+        span.style.opacity = '0.6';
+        span.style.fontStyle = 'italic';
+        // Do NOT cache the negative sentinel: adding a key/token later must
+        // still allow a fresh provider attempt on the next open.
+        span.textContent = (workData && (workData.title || workData.key))
+            ? NO_SYNOPSIS_TEXT
+            : 'Failed to load description. Please check your connection or try again.';
+        DOM.detailsDescription.replaceChildren(span);
     }
 };
 export const closeDetailsDrawer = () => {
@@ -704,11 +1111,22 @@ DOM.detailsDrawer.addEventListener('close', () => {
     DOM.detailsDrawer.classList.remove('active');
 });
 export const needsTranslation = (b, targetLang) => {
+    // Non-OL docs (/gb/..., /hc/...) must never fire Open Library edition
+    // requests — they would be guaranteed 404s.
+    if (!b || !isOpenLibraryWorkKey(b.key)) return false;
     if (!DOM.translateToggle || !DOM.translateToggle.checked) return false;
     if (!targetLang || !b.key) return false;
     const cacheKey = `${b.key}_${targetLang}`;
     if (translationCache.has(cacheKey)) return false;
     if (translationPromiseCache.has(cacheKey)) return false;
+    // Wikidata resolved a localized title but deliberately left the cover to
+    // the progressive edition lookup: keep the card eligible for a cover-only
+    // pass (and clear the marker in scheduleSingleCardTranslation so it runs
+    // at most once).
+    if (isTranslateCoversEnabled() && titleOnlyNeedsCoverKeys
+        && titleOnlyNeedsCoverKeys.has(cacheKey) && !translationCoverCache.has(cacheKey)) {
+        return true;
+    }
 
     const targetNorm = normalizeLanguageCode(targetLang);
     const bookLangs = (b.language || []).map(l => normalizeLanguageCode(l));
@@ -854,6 +1272,9 @@ export const scheduleSingleCardTranslation = (workKey) => {
     if (!targetLang || !workKey) return;
     const cacheKey = `${workKey}_${targetLang}`;
     if (translationCache.has(cacheKey) || translationPromiseCache.has(cacheKey)) return;
+    // One-shot marker from the Wikidata title fill-in: consume it here so a
+    // cover-only lookup can run, but never repeats on later observations.
+    if (titleOnlyNeedsCoverKeys) titleOnlyNeedsCoverKeys.delete(cacheKey);
 
     const doc = (currentViewMode === 'library' ? library : allDisplayedDocs).find(d => d.key === workKey);
     if (!doc || !needsTranslation(doc, targetLang)) return;
@@ -2333,6 +2754,111 @@ if (DOM.toggleTrendingBtn && DOM.toggleGenresBtn) {
     new MutationObserver(updateDiscoverToggleLabels).observe(DOM.toggleGenresBtn, { attributes: true, attributeFilter: ['class'] });
 }
 updateDiscoverToggleLabels();
+
+// Hybrid & Providers settings UI sync (called from boot and from main.js when
+// a provider/toggle changes, as well as from the global reset below).
+export const syncProviderRateBars = () => {
+    const snap = getProviderRateUsageSnapshot();
+    const now = Date.now();
+    const applyBar = (info, barEl, fillEl, labelEl, pillEl) => {
+        if (!info) return;
+        if (pillEl) {
+            if (!info.connected) {
+                pillEl.style.display = 'none';
+            } else {
+                pillEl.style.display = 'inline-flex';
+                pillEl.classList.remove('is-warn', 'is-error');
+                if (info.tokenInvalid) {
+                    pillEl.textContent = 'Invalid';
+                    pillEl.classList.add('is-error');
+                } else if (info.blockedUntil > now) {
+                    const mins = Math.max(1, Math.ceil((info.blockedUntil - now) / 60000));
+                    pillEl.textContent = `Cooldown ${mins}m`;
+                    pillEl.classList.add('is-warn');
+                } else {
+                    pillEl.textContent = 'Connected';
+                }
+            }
+        }
+        if (!barEl) return;
+        if (!info.connected) {
+            barEl.style.display = 'none';
+            return;
+        }
+        barEl.style.display = 'flex';
+        if (fillEl) {
+            fillEl.style.width = `${Math.max(0, Math.min(100, info.percent))}%`;
+            fillEl.classList.remove('is-warn', 'is-danger');
+            if (info.tokenInvalid || info.blockedUntil > now || info.percent >= 90) {
+                fillEl.classList.add('is-danger');
+            } else if (info.percent >= 70) {
+                fillEl.classList.add('is-warn');
+            }
+        }
+        if (labelEl) {
+            if (info.tokenInvalid) {
+                labelEl.textContent = 'Token rejected (401)';
+            } else if (info.blockedUntil > now) {
+                const secs = Math.max(1, Math.ceil((info.blockedUntil - now) / 1000));
+                const timeStr = secs >= 60 ? `${Math.ceil(secs / 60)}m` : `${secs}s`;
+                labelEl.textContent = `Rate-limited (${timeStr})`;
+            } else {
+                labelEl.textContent = `${info.used.toLocaleString()} / ${info.limit.toLocaleString()} ${info.unit}`;
+            }
+        }
+    };
+    applyBar(snap.googlebooks, DOM.gbooksUsageBar, DOM.gbooksUsageFill, DOM.gbooksUsageLabel, DOM.gbooksStatusPill);
+    applyBar(snap.hardcover, DOM.hardcoverUsageBar, DOM.hardcoverUsageFill, DOM.hardcoverUsageLabel, DOM.hardcoverStatusPill);
+};
+
+export const retryMissingCoversInGrid = () => {
+    if (!DOM.grid || !isExternalEnrichmentEnabled()) return;
+    if (!getGoogleBooksApiKey() && !getHardcoverApiToken()) return;
+    const docs = currentViewMode === 'library' ? library : allDisplayedDocs;
+    if (!Array.isArray(docs) || docs.length === 0) return;
+    const byKey = new Map();
+    docs.forEach((doc) => { if (doc && doc.key) byKey.set(doc.key, doc); });
+    const cards = DOM.grid.querySelectorAll('.book-card');
+    const coverObserver = getSharedCoverObserver();
+    cards.forEach((card) => {
+        const key = card.dataset && card.dataset.key;
+        if (!key || !card.querySelector('.no-cover')) return;
+        const doc = byKey.get(key);
+        if (!doc || doc.cover_i || doc.cover_edition_key || doc.external_cover_url) return;
+        if (coverObserver) {
+            pendingCoverCardMap.set(card, doc);
+            coverObserver.observe(card);
+        } else {
+            resolveMissingCover(doc, card);
+        }
+    });
+};
+
+export const syncHybridSettingsUI = () => {
+    if (DOM.searchProviderSelect) DOM.searchProviderSelect.value = getSearchProviderSetting();
+    if (DOM.enrichmentToggle) DOM.enrichmentToggle.checked = isExternalEnrichmentEnabled();
+    if (DOM.wikidataTransToggle) DOM.wikidataTransToggle.checked = isWikidataTranslationEnabled();
+    if (DOM.gbooksKeyInput) DOM.gbooksKeyInput.value = getGoogleBooksApiKey();
+    if (DOM.hardcoverTokenInput) DOM.hardcoverTokenInput.value = getHardcoverApiToken();
+    syncProviderRateBars();
+};
+
+export const syncProviderFilterUI = () => {
+    const provider = getSearchProviderSetting();
+    const isExternalOnly = provider === 'googlebooks' || provider === 'hardcover';
+    const olOnlyHint = isExternalOnly ? 'Open Library only filter (inactive in current search backend)' : '';
+    for (const el of [DOM.incPlace, DOM.excPlace, DOM.incPerson, DOM.excPerson]) {
+        if (!el) continue;
+        el.disabled = isExternalOnly;
+        el.title = olOnlyHint;
+        const group = el.closest('.filter-group') || el.parentElement;
+        if (!group) continue;
+        group.classList.toggle('ol-only-filter-disabled', isExternalOnly);
+        const label = group.querySelector('label');
+        if (label) label.title = olOnlyHint;
+    }
+};
+
 export const resetAllSettingsToDefault = () => {
     // 1. Clear all preference & advanced settings keys from storage (keeps bookmarks intact)
     const settingKeys = [
@@ -2540,6 +3066,15 @@ export const resetAllSettingsToDefault = () => {
         fetchOpenLibrary.resetBurstTokens();
         fetchOpenLibrary.triggerPacingUpdate();
     }
+
+    // 15b. Hybrid & Providers: reset backend and toggles to defaults.
+    // BYOK credentials (ole_gbooks_key / ole_hardcover_token) are deliberately
+    // PRESERVED — explicit deletion belongs to #clearProviderKeysBtn only.
+    setSearchProviderSetting('hybrid');
+    setExternalEnrichmentEnabled(true);
+    setWikidataTranslationEnabled(true);
+    syncHybridSettingsUI();
+    syncProviderFilterUI();
 
     // 16. Button feedback
     const resetBtn = DOM.resetSettingsBtn || document.getElementById('resetSettingsBtn');

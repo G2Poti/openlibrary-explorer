@@ -2,7 +2,7 @@
 // exported by ANOTHER module but neither declared nor imported locally.
 // (Method calls / locals are ignored: only cross-module misses are reported.)
 const fs = require('fs');
-const mods = ['main.js', 'book-features.js', 'app-ui.js', 'storage-cache.js', 'network-engine.js', 'utils.js', 'dom.js'];
+const mods = ['main.js', 'book-features.js', 'app-ui.js', 'storage-cache.js', 'network-engine.js', 'utils.js', 'dom.js', 'enrichment-providers.js'];
 const src = {};
 for (const f of mods) src[f] = fs.readFileSync(f, 'utf8');
 

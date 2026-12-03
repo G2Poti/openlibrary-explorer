@@ -69,8 +69,14 @@ import {
     syncWheelListener,
     syncSchedulerControls, updateTelemetryPinState, toggleTelemetryHUD, syncTelemetryHUD,
     initDraggableTelemetry, updateDiscoverToggleLabels,
-    positionRailPopovers, closeAllRailPopovers, renderSynopsis, currentDrawerWorkKey
+    positionRailPopovers, closeAllRailPopovers, renderSynopsis, currentDrawerWorkKey,
+    syncHybridSettingsUI, syncProviderFilterUI, syncProviderRateBars, retryMissingCoversInGrid
 } from './app-ui.js';
+import {
+    setSearchProviderSetting, setExternalEnrichmentEnabled, setWikidataTranslationEnabled,
+    setGoogleBooksApiKey, setHardcoverApiToken, clearAllProviderCredentials,
+    subscribeProviderRateUsage
+} from './enrichment-providers.js';
 // → utils.js: _escMap, escapeHTML, renderErrorHTML, cleanSubjects
 // → storage-cache.js: safeStorage
 // → utils.js: ANNA_ARCHIVE_URL, API_BASE, API_CONTACT_EMAIL
@@ -1391,6 +1397,95 @@ if (DOM.enhancedAutofillToggle) {
     DOM.enhancedAutofillToggle.checked = safeStorage.getItem('ole_enhanced_autofill') !== 'false';
     DOM.enhancedAutofillToggle.addEventListener('change', () => {
         safeStorage.setItem('ole_enhanced_autofill', DOM.enhancedAutofillToggle.checked ? 'true' : 'false');
+    });
+}
+
+// ── Hybrid Backend: Providers & Search Backend Settings ───────────────────
+// → enrichment-providers.js: setSearchProviderSetting, setExternalEnrichmentEnabled,
+//   setWikidataTranslationEnabled, setGoogleBooksApiKey, setHardcoverApiToken,
+//   clearAllProviderCredentials
+// → app-ui.js: syncHybridSettingsUI, syncProviderFilterUI
+//
+// Credential hygiene: the Google Books key and Hardcover token are ONLY read
+// from / written to safeStorage via the setters below. They are never read
+// into hash state, INPUT_IDS, watchInputs, or any JSON/CSV export path.
+syncHybridSettingsUI();
+syncProviderFilterUI();
+subscribeProviderRateUsage(syncProviderRateBars);
+
+if (DOM.searchProviderSelect) {
+    DOM.searchProviderSelect.addEventListener('change', () => {
+        setSearchProviderSetting(DOM.searchProviderSelect.value);
+        syncProviderFilterUI();
+        syncSortNoteState();
+        checkInputs();
+    });
+}
+if (DOM.enrichmentToggle) {
+    DOM.enrichmentToggle.addEventListener('change', () => {
+        setExternalEnrichmentEnabled(DOM.enrichmentToggle.checked);
+        if (DOM.enrichmentToggle.checked) retryMissingCoversInGrid();
+    });
+}
+if (DOM.wikidataTransToggle) {
+    DOM.wikidataTransToggle.addEventListener('change', () => {
+        setWikidataTranslationEnabled(DOM.wikidataTransToggle.checked);
+    });
+}
+if (DOM.gbooksKeyInput) {
+    const saveGbooksKey = () => {
+        setGoogleBooksApiKey(DOM.gbooksKeyInput.value);
+        syncProviderRateBars();
+    };
+    DOM.gbooksKeyInput.addEventListener('input', saveGbooksKey);
+    DOM.gbooksKeyInput.addEventListener('change', () => {
+        saveGbooksKey();
+        retryMissingCoversInGrid();
+    });
+}
+if (DOM.hardcoverTokenInput) {
+    const saveHardcoverToken = () => {
+        setHardcoverApiToken(DOM.hardcoverTokenInput.value);
+        syncProviderRateBars();
+    };
+    DOM.hardcoverTokenInput.addEventListener('input', saveHardcoverToken);
+    DOM.hardcoverTokenInput.addEventListener('change', () => {
+        saveHardcoverToken();
+        retryMissingCoversInGrid();
+    });
+}
+if (DOM.clearProviderKeysBtn) {
+    let confirmTimer = null;
+    let isConfirming = false;
+    const baseLabel = 'Clear API Keys / Tokens';
+    DOM.clearProviderKeysBtn.addEventListener('click', (e) => {
+        if (!isConfirming) {
+            e.preventDefault();
+            e.stopPropagation();
+            isConfirming = true;
+            DOM.clearProviderKeysBtn.textContent = 'Confirm Clear Keys?';
+            DOM.clearProviderKeysBtn.style.borderColor = '#ef4444';
+            DOM.clearProviderKeysBtn.style.color = '#ef4444';
+            confirmTimer = setTimeout(() => {
+                isConfirming = false;
+                DOM.clearProviderKeysBtn.textContent = baseLabel;
+                DOM.clearProviderKeysBtn.style.borderColor = '';
+                DOM.clearProviderKeysBtn.style.color = '';
+            }, 3000);
+            return;
+        }
+        if (confirmTimer) clearTimeout(confirmTimer);
+        isConfirming = false;
+        clearAllProviderCredentials();
+        if (DOM.gbooksKeyInput) DOM.gbooksKeyInput.value = '';
+        if (DOM.hardcoverTokenInput) DOM.hardcoverTokenInput.value = '';
+        syncHybridSettingsUI();
+        DOM.clearProviderKeysBtn.style.borderColor = '';
+        DOM.clearProviderKeysBtn.style.color = '';
+        DOM.clearProviderKeysBtn.textContent = 'Keys Cleared';
+        setTimeout(() => {
+            DOM.clearProviderKeysBtn.textContent = baseLabel;
+        }, 1500);
     });
 }
 

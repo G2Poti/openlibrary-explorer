@@ -94,6 +94,9 @@ export const isLibraryWork = (workKey) => {
 // Session cache for work-key -> synopsis, so re-opening the details drawer
 // doesn't re-fetch the work JSON just to show the description again.
 export const descriptionCache = new Map();
+// Parallel RAM-only metadata cache: which provider a cached synopsis came from.
+// Kept out of the public API surface; getCachedSynopsis() stays string-only.
+const descriptionSourceCache = new Map();
 export const translationReverseIndex = new Map();
 export const rebuildTranslationReverseIndex = () => {
     translationReverseIndex.clear();
@@ -110,7 +113,11 @@ export const rebuildTranslationReverseIndex = () => {
         translationReverseIndex.get(lang).set(translatedTitle.trim().toLowerCase(), workKey);
     }
 };
-export const setTranslationCache = (cacheKey, title, coverId = null, editionKey = null, isNegative = false) => {
+export const setTranslationCache = (cacheKey, title, coverId = null, editionKey = null, isNegativeOrOptions = false) => {
+    const isNegative = typeof isNegativeOrOptions === 'boolean'
+        ? isNegativeOrOptions
+        : Boolean(isNegativeOrOptions && typeof isNegativeOrOptions === 'object' && isNegativeOrOptions.isNegative);
+    const preserveCover = Boolean(isNegativeOrOptions && typeof isNegativeOrOptions === 'object' && isNegativeOrOptions.preserveCover);
     if (typeof title !== 'string') return;
     const prevTitle = translationCache.get(cacheKey);
     // LRU Refresh: delete and set moves entry to the tail (newest)
@@ -123,8 +130,11 @@ export const setTranslationCache = (cacheKey, title, coverId = null, editionKey 
         if (translationCoverCache.has(cacheKey)) translationCoverCache.delete(cacheKey);
         translationCoverCache.set(cacheKey, { cover_i: validCoverId });
     } else {
-        // If there is no positive localized cover ID, do not store an empty/bogus cover entry
-        translationCoverCache.delete(cacheKey);
+        // If there is no positive localized cover ID, do not store an empty/bogus cover entry.
+        // Wikidata title-only updates must never wipe an already-resolved localized cover.
+        if (!preserveCover) {
+            translationCoverCache.delete(cacheKey);
+        }
     }
 
     const lastUnderscore = cacheKey.lastIndexOf('_');
@@ -384,22 +394,65 @@ export let coverFetchActive = 0;
 export const coverFetchQueue = [];
 
 /**
- * Unified Cover ID and URL Normalizer
+ * Unified Cover ID and URL Normalizer.
+ * OL numeric IDs / edition keys keep their legacy shape; external cover URLs
+ * (Google Books, Hardcover, ...) are strictly validated and served directly.
  */
+export const isExternalCoverUrl = (coverId) => /^https?:\/\//i.test(String(coverId || '').trim());
+
+// Deterministic 32-bit DJB2 hash (hex) for external cover URLs — keeps the
+// IDB/RAM cache keys short and stable without leaking long query strings.
+const djb2HashHex = (value) => {
+    let hash = 5381;
+    const str = String(value || '');
+    for (let i = 0; i < str.length; i++) {
+        hash = ((hash << 5) + hash + str.charCodeAt(i)) >>> 0; // hash * 33 + c
+    }
+    return (hash >>> 0).toString(16).padStart(8, '0');
+};
+
 export const normalizeCoverId = (coverId) => {
     if (!coverId) return '';
-    return String(coverId).replace(/^\/books\//, '').trim();
+    let raw = String(coverId).trim();
+
+    if (/^https?:\/\//i.test(raw)) {
+        // Reject whitespace, quote characters and control chars before any
+        // URL is allowed to reach an <img src> or an innerHTML interpolation.
+        if (/[\s<>"']|[\x00-\x1f\x7f]/.test(raw)) return '';
+        // Upgrade insecure Google Books image hosts, then drop the curl edge.
+        raw = raw
+            .replace(/^http:\/\/books\.google\.com\b/i, 'https://books.google.com')
+            .replace(/^http:\/\/books\.googleusercontent\.com\b/i, 'https://books.googleusercontent.com')
+            .replace(/([?&])edge=curl(?:&|$)/gi, (_fullMatch, separator) => separator)
+            .replace(/[?&]+$/, '');
+        return /^https?:\/\/[^\s<>"']+$/i.test(raw) ? raw : '';
+    }
+
+    // Never let executable/malformed schemes survive as "cover IDs".
+    if (/^(?:javascript|data|vbscript|file):/i.test(raw)) return '';
+    return raw.replace(/^\/books\//, '').trim();
+};
+
+/**
+ * Single shared key resolver for every cover RAM / IDB lookup and write.
+ * External URLs are stored under `ext_<hash>`; OL IDs stay unchanged.
+ */
+export const toCoverStorageKey = (cleanId) => {
+    if (!cleanId) return '';
+    return isExternalCoverUrl(cleanId) ? `ext_${djb2HashHex(cleanId)}` : cleanId;
 };
 
 /**
  * Unified Cover URL Resolver
  * Routes through the Cloudflare Worker proxy (/covers/...) when customProxyUrl is active,
  * and falls back cleanly to covers.openlibrary.org in non-proxy mode.
+ * External URLs are returned verbatim — never sent to the OL proxy/CDN.
  */
 export const getCoverUrl = (coverId, size = 'M', defaultFalse = false) => {
     if (!coverId) return null;
     const cleanId = normalizeCoverId(coverId);
     if (!cleanId) return null;
+    if (isExternalCoverUrl(cleanId)) return cleanId;
     const isOlid = cleanId.startsWith('OL') || cleanId.endsWith('M');
     const path = isOlid ? `b/olid/${cleanId}-${size}.jpg` : `b/id/${cleanId}-${size}.jpg`;
     const query = defaultFalse ? '?default=false' : '';
@@ -413,9 +466,18 @@ export const getCoverUrl = (coverId, size = 'M', defaultFalse = false) => {
 export const rememberCoverInMemory = (coverId, dataUrl) => {
     const cleanId = normalizeCoverId(coverId);
     if (!cleanId || !dataUrl) return;
-    coverMemoryCache.set(cleanId, dataUrl);
+    const storageKey = toCoverStorageKey(cleanId);
+    const existing = coverMemoryCache.get(storageKey);
+    if (existing && existing !== dataUrl && typeof existing === 'string' && existing.startsWith('blob:')) {
+        try { URL.revokeObjectURL(existing); } catch { }
+    }
+    coverMemoryCache.set(storageKey, dataUrl);
     if (coverMemoryCache.size > COVER_MEMORY_CACHE_MAX) {
         const oldest = coverMemoryCache.keys().next().value;
+        const oldestVal = coverMemoryCache.get(oldest);
+        if (typeof oldestVal === 'string' && oldestVal.startsWith('blob:')) {
+            try { URL.revokeObjectURL(oldestVal); } catch { }
+        }
         coverMemoryCache.delete(oldest);
     }
 };
@@ -423,13 +485,13 @@ export const rememberCoverInMemory = (coverId, dataUrl) => {
 export const getCoverFromMemory = (coverId) => {
     const cleanId = normalizeCoverId(coverId);
     if (!cleanId) return null;
-    return coverMemoryCache.get(cleanId) || null;
+    return coverMemoryCache.get(toCoverStorageKey(cleanId)) || null;
 };
 
 export const hasCoverInMemory = (coverId) => {
     const cleanId = normalizeCoverId(coverId);
     if (!cleanId) return false;
-    return coverMemoryCache.has(cleanId);
+    return coverMemoryCache.has(toCoverStorageKey(cleanId));
 };
 
 export const COVER_404_MEMORY_CACHE_MAX = 500;
@@ -465,15 +527,16 @@ export const initCoverIndex = () => {
 export const rememberCoverNegative = (coverId, reason = '404') => {
     const cleanId = normalizeCoverId(coverId);
     if (!cleanId) return;
+    const storageKey = toCoverStorageKey(cleanId);
     const record = { ts: Date.now(), reason };
-    cover404MemoryCache.set(cleanId, record);
-    knownNegCoverIds.add(cleanId);
+    cover404MemoryCache.set(storageKey, record);
+    knownNegCoverIds.add(storageKey);
     if (cover404MemoryCache.size > COVER_404_MEMORY_CACHE_MAX) {
         const oldest = cover404MemoryCache.keys().next().value;
         cover404MemoryCache.delete(oldest);
     }
     if (!coverIdbSuspect) {
-        coverStore.setItem(`${COVER_404_DB_PREFIX}${cleanId}`, JSON.stringify(record)).catch(() => { });
+        coverStore.setItem(`${COVER_404_DB_PREFIX}${storageKey}`, JSON.stringify(record)).catch(() => { });
     }
 };
 
@@ -493,23 +556,24 @@ export const raceCoverIdb = (promise, timeoutMs = 1200) => {
 export const getNegativeCachedCover = async (coverId) => {
     const cleanId = normalizeCoverId(coverId);
     if (!cleanId) return null;
-    if (cover404MemoryCache.has(cleanId)) {
-        const memRecord = cover404MemoryCache.get(cleanId);
+    const storageKey = toCoverStorageKey(cleanId);
+    if (cover404MemoryCache.has(storageKey)) {
+        const memRecord = cover404MemoryCache.get(storageKey);
         if (memRecord && memRecord.ts && (Date.now() - memRecord.ts > COVER_CACHE_TTL)) {
-            cover404MemoryCache.delete(cleanId);
+            cover404MemoryCache.delete(storageKey);
         } else {
             return memRecord;
         }
     }
     if (coverIdbSuspect) return null;
-    if (knownCoverIndexReady && !knownNegCoverIds.has(cleanId)) return null;
+    if (knownCoverIndexReady && !knownNegCoverIds.has(storageKey)) return null;
     try {
-        const raw = await raceCoverIdb(coverStore.getItem(`${COVER_404_DB_PREFIX}${cleanId}`));
+        const raw = await raceCoverIdb(coverStore.getItem(`${COVER_404_DB_PREFIX}${storageKey}`));
         if (!raw) return null;
         const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
         if (!parsed || (parsed.ts && Date.now() - parsed.ts > COVER_CACHE_TTL)) return null;
-        cover404MemoryCache.set(cleanId, parsed);
-        knownNegCoverIds.add(cleanId);
+        cover404MemoryCache.set(storageKey, parsed);
+        knownNegCoverIds.add(storageKey);
         if (cover404MemoryCache.size > COVER_404_MEMORY_CACHE_MAX) {
             const oldest = cover404MemoryCache.keys().next().value;
             cover404MemoryCache.delete(oldest);
@@ -530,14 +594,15 @@ const blobToObjectOrDataUrl = (blob) => {
 export const getCachedCoverDataUrl = async (coverId) => {
     const cleanId = normalizeCoverId(coverId);
     if (!cleanId) return null;
-    const inMem = getCoverFromMemory(cleanId);
+    const storageKey = toCoverStorageKey(cleanId);
+    const inMem = getCoverFromMemory(storageKey);
     if (inMem) return inMem;
     if (coverIdbSuspect) return null;
-    if (knownCoverIndexReady && !knownCachedCoverIds.has(cleanId)) return null;
+    if (knownCoverIndexReady && !knownCachedCoverIds.has(storageKey)) return null;
     try {
-        let raw = await coverStore.getItem(`${COVER_DB_PREFIX}${cleanId}`);
+        let raw = await coverStore.getItem(`${COVER_DB_PREFIX}${storageKey}`);
         if (!raw && coverStore !== localforage) {
-            raw = await localforage.getItem(`${COVER_DB_PREFIX}${cleanId}`).catch(() => null);
+            raw = await localforage.getItem(`${COVER_DB_PREFIX}${storageKey}`).catch(() => null);
         }
         if (!raw) return null;
         const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
@@ -550,7 +615,7 @@ export const getCachedCoverDataUrl = async (coverId) => {
         }
         if (!resolvedUrl) return null;
         rememberCoverInMemory(cleanId, resolvedUrl);
-        knownCachedCoverIds.add(cleanId);
+        knownCachedCoverIds.add(storageKey);
         return resolvedUrl;
     } catch {
         return null;
@@ -559,12 +624,19 @@ export const getCachedCoverDataUrl = async (coverId) => {
 
 export const getWorkApiUrl = (key) => {
     if (!key) return '';
-    if (key.startsWith('http')) return key.endsWith('.json') ? key : `${key}.json`;
-    const cleanKey = key.startsWith('/') ? key : `/${key}`;
-    if (!cleanKey.startsWith('/works/') && !cleanKey.startsWith('/books/')) {
+    const rawKey = String(key);
+    // Absolute URLs are used verbatim (existing behavior).
+    if (rawKey.startsWith('http')) return rawKey.endsWith('.json') ? rawKey : `${rawKey}.json`;
+    const cleanKey = rawKey.startsWith('/') ? rawKey : `/${rawKey}`;
+    // Never fire guaranteed 404s at Open Library for non-OL documents
+    // (`/gb/...`, `/hc/...`, legacy `gb:` / `hc:` keys, etc.).
+    if (/^\/(?:works|books)\/OL[1-9]\d*[WM]$/.test(cleanKey)) {
+        return `https://openlibrary.org${cleanKey}.json`;
+    }
+    if (/^\/OL[1-9]\d*[WM]$/.test(cleanKey)) {
         return `https://openlibrary.org/works${cleanKey}.json`;
     }
-    return `https://openlibrary.org${cleanKey}.json`;
+    return '';
 };
 
 export const clearCoverStore = async () => {
@@ -598,28 +670,36 @@ export const clearCoverStore = async () => {
 
 export const cacheCoverInBackground = (coverId) => {
     const cleanId = normalizeCoverId(coverId);
-    if (!cleanId || coverFetchInFlight.has(cleanId) || coverInFlightPromises.has(cleanId)) return;
-    if (cover404MemoryCache.has(cleanId) || hasCoverInMemory(cleanId)) return;
-    coverFetchInFlight.add(cleanId);
+    if (!cleanId) return;
+    // External cover hosts (e.g. books.google.com/books/content) do not send
+    // CORS headers: never fetch/archive them here — <img> loads them directly.
+    if (isExternalCoverUrl(cleanId)) return;
+    const storageKey = toCoverStorageKey(cleanId);
+    if (coverFetchInFlight.has(storageKey) || coverInFlightPromises.has(storageKey)) return;
+    if (cover404MemoryCache.has(storageKey) || hasCoverInMemory(cleanId)) return;
+    coverFetchInFlight.add(storageKey);
     coverFetchQueue.push(cleanId);
     processCoverFetchQueue();
 };
 
 export const processCoverFetchQueue = () => {
     while (coverFetchActive < COVER_FETCH_MAX_CONCURRENT && coverFetchQueue.length > 0) {
-        const coverId = coverFetchQueue.shift();
-        const cleanId = normalizeCoverId(coverId);
-        if (!cleanId || cover404MemoryCache.has(cleanId) || hasCoverInMemory(cleanId)) {
-            coverFetchInFlight.delete(coverId);
+        const queuedId = coverFetchQueue.shift();
+        const cleanId = normalizeCoverId(queuedId);
+        const storageKey = toCoverStorageKey(cleanId);
+        if (!cleanId || isExternalCoverUrl(cleanId) || cover404MemoryCache.has(storageKey) || hasCoverInMemory(storageKey)) {
+            coverFetchInFlight.delete(queuedId);
             coverFetchInFlight.delete(cleanId);
+            coverFetchInFlight.delete(storageKey);
             continue;
         }
         coverFetchActive++;
         fetchCoverDataUrl(cleanId)
             .catch(() => { /* best-effort only */ })
             .finally(() => {
-                coverFetchInFlight.delete(coverId);
+                coverFetchInFlight.delete(queuedId);
                 coverFetchInFlight.delete(cleanId);
+                coverFetchInFlight.delete(storageKey);
                 coverFetchActive--;
                 processCoverFetchQueue();
             });
@@ -636,6 +716,7 @@ const scheduleIdleTask = (fn) => {
 };
 
 const persistCoverBlobToCache = async (cleanId, blob, fallbackUrl = '') => {
+    const storageKey = toCoverStorageKey(cleanId);
     if (!blob || blob.size < 100) {
         rememberCoverNegative(cleanId, 'empty_placeholder');
         return null;
@@ -645,8 +726,8 @@ const persistCoverBlobToCache = async (cleanId, blob, fallbackUrl = '') => {
         rememberCoverInMemory(cleanId, objectUrl);
         // Persist Blobs <= 400 KB in dedicated IDB cover store (skips base64/JSON overhead)
         if (blob.size <= 400 * 1024 && !coverIdbSuspect) {
-            knownCachedCoverIds.add(cleanId);
-            coverStore.setItem(`${COVER_DB_PREFIX}${cleanId}`, { ts: Date.now(), blob }).catch(() => { });
+            knownCachedCoverIds.add(storageKey);
+            coverStore.setItem(`${COVER_DB_PREFIX}${storageKey}`, { ts: Date.now(), blob }).catch(() => { });
         }
         return objectUrl;
     }
@@ -660,15 +741,16 @@ const persistCoverBlobToCache = async (cleanId, blob, fallbackUrl = '') => {
     if (dataUrl) {
         rememberCoverInMemory(cleanId, dataUrl);
         if (!coverIdbSuspect) {
-            knownCachedCoverIds.add(cleanId);
-            coverStore.setItem(`${COVER_DB_PREFIX}${cleanId}`, { ts: Date.now(), dataUrl }).catch(() => { });
+            knownCachedCoverIds.add(storageKey);
+            coverStore.setItem(`${COVER_DB_PREFIX}${storageKey}`, { ts: Date.now(), dataUrl }).catch(() => { });
         }
     }
     return dataUrl;
 };
 
 const archiveStreamedCoverFromCache = (cleanId, url) => {
-    if (!cleanId || !url || hasCoverInMemory(cleanId) || cover404MemoryCache.has(cleanId) || coverInFlightPromises.has(cleanId)) {
+    const storageKey = toCoverStorageKey(cleanId);
+    if (!cleanId || !url || isExternalCoverUrl(cleanId) || hasCoverInMemory(cleanId) || cover404MemoryCache.has(storageKey) || coverInFlightPromises.has(storageKey)) {
         return;
     }
     const archivePromise = (async () => {
@@ -683,10 +765,10 @@ const archiveStreamedCoverFromCache = (cleanId, url) => {
             return null;
         }
     })();
-    coverInFlightPromises.set(cleanId, archivePromise);
+    coverInFlightPromises.set(storageKey, archivePromise);
     archivePromise.finally(() => {
-        if (coverInFlightPromises.get(cleanId) === archivePromise) {
-            coverInFlightPromises.delete(cleanId);
+        if (coverInFlightPromises.get(storageKey) === archivePromise) {
+            coverInFlightPromises.delete(storageKey);
         }
     });
     return archivePromise;
@@ -702,8 +784,9 @@ const flushCoverArchiveQueue = () => {
     if (coverHydrationActive > 0 || coverArchiveQueue.length === 0) return;
     while (coverArchiveActive < 2 && coverArchiveQueue.length > 0 && coverHydrationActive === 0) {
         const item = coverArchiveQueue.pop();
-        queuedArchiveIds.delete(item.cleanId);
-        if (hasCoverInMemory(item.cleanId) || cover404MemoryCache.has(item.cleanId)) continue;
+        const storageKey = toCoverStorageKey(item.cleanId);
+        queuedArchiveIds.delete(storageKey);
+        if (hasCoverInMemory(item.cleanId) || cover404MemoryCache.has(storageKey)) continue;
         coverArchiveActive++;
         Promise.resolve(archiveStreamedCoverFromCache(item.cleanId, item.url))
             .catch(() => null)
@@ -717,10 +800,11 @@ const flushCoverArchiveQueue = () => {
 };
 
 const enqueueCoverArchive = (cleanId, url) => {
-    if (!cleanId || !url || hasCoverInMemory(cleanId) || cover404MemoryCache.has(cleanId) || queuedArchiveIds.has(cleanId)) {
+    const storageKey = toCoverStorageKey(cleanId);
+    if (!cleanId || !url || isExternalCoverUrl(cleanId) || hasCoverInMemory(cleanId) || cover404MemoryCache.has(storageKey) || queuedArchiveIds.has(storageKey)) {
         return;
     }
-    queuedArchiveIds.add(cleanId);
+    queuedArchiveIds.add(storageKey);
     coverArchiveQueue.push({ cleanId, url });
     if (coverHydrationActive === 0) {
         scheduleIdleTask(flushCoverArchiveQueue);
@@ -731,12 +815,16 @@ export const fetchCoverDataUrl = async (coverId, skipNegativeCheck = false) => {
     if (!coverId) return null;
     const cleanId = normalizeCoverId(coverId);
     if (!cleanId) return null;
+    // External cover hosts (e.g. books.google.com/books/content) do not send
+    // CORS headers. <img> can still paint them; fetch() cannot — bail out.
+    if (isExternalCoverUrl(cleanId)) return null;
+    const storageKey = toCoverStorageKey(cleanId);
 
     const inMem = getCoverFromMemory(cleanId);
     if (inMem) return inMem;
 
-    if (coverInFlightPromises.has(cleanId)) {
-        return coverInFlightPromises.get(cleanId);
+    if (coverInFlightPromises.has(storageKey)) {
+        return coverInFlightPromises.get(storageKey);
     }
 
     const taskPromise = (async () => {
@@ -772,12 +860,12 @@ export const fetchCoverDataUrl = async (coverId, skipNegativeCheck = false) => {
         }
     })();
 
-    coverInFlightPromises.set(cleanId, taskPromise);
+    coverInFlightPromises.set(storageKey, taskPromise);
     try {
         return await taskPromise;
     } finally {
-        if (coverInFlightPromises.get(cleanId) === taskPromise) {
-            coverInFlightPromises.delete(cleanId);
+        if (coverInFlightPromises.get(storageKey) === taskPromise) {
+            coverInFlightPromises.delete(storageKey);
         }
     }
 };
@@ -875,6 +963,38 @@ export const loadOneCover = async (img) => {
     const cleanId = normalizeCoverId(rawCoverId);
     if (!cleanId) return;
 
+    // External covers (Google Books, Hardcover, Archive.org, ...) do NOT send
+    // Access-Control-Allow-Origin. Setting crossOrigin='anonymous' or trying
+    // the fetch() fallback in streamOneCover would abort every one of them.
+    // Paint the validated HTTPS URL directly with the referrer stripped.
+    if (isExternalCoverUrl(cleanId)) {
+        const externalNeg = await getNegativeCachedCover(cleanId);
+        if (externalNeg || !img.isConnected) {
+            replaceWithNoCover(img);
+            return;
+        }
+        img.removeAttribute('crossorigin');
+        img.referrerPolicy = 'no-referrer';
+        img.onload = () => {
+            if (!img.isConnected) return;
+            if (img.naturalWidth <= 1 && img.naturalHeight <= 1) {
+                rememberCoverNegative(cleanId, 'empty_placeholder');
+                replaceWithNoCover(img);
+                return;
+            }
+            img.classList.remove('cover-pending', 'cover-loading');
+            img.classList.add('cover-fresh');
+        };
+        img.onerror = () => {
+            rememberCoverNegative(cleanId, '404');
+            replaceWithNoCover(img);
+        };
+        img.alt = 'Cover Image';
+        img.src = cleanId;
+        img.classList.remove('cover-pending', 'cover-loading');
+        return;
+    }
+
     // Fast RAM check first (zero IDB round-trip on memory hit)
     let dataUrl = getCoverFromMemory(cleanId);
     if (dataUrl) {
@@ -968,6 +1088,9 @@ export const getCachedSynopsis = async (workKey) => {
         if (!parsed || Date.now() - parsed.ts > SYNOPSIS_CACHE_TTL) return null;
         if (parsed.desc && parsed.desc !== 'No synopsis available for this work.') {
             descriptionCache.set(workKey, parsed.desc);
+            if (typeof parsed.source === 'string' && parsed.source.trim()) {
+                descriptionSourceCache.set(workKey, parsed.source);
+            }
             return parsed.desc;
         }
         return null;
@@ -976,10 +1099,28 @@ export const getCachedSynopsis = async (workKey) => {
     }
 };
 
-export const cacheSynopsis = (workKey, desc) => {
+/**
+ * Backwards-compatible metadata accessor: plain string|null `getCachedSynopsis`
+ * remains unchanged, while this returns the description plus its source label
+ * (RAM or IndexedDB) for the details drawer's attribution badge.
+ */
+export const getCachedSynopsisMeta = async (workKey) => {
+    if (!workKey) return null;
+    const desc = await getCachedSynopsis(workKey);
+    if (!desc) return null;
+    const source = descriptionSourceCache.get(workKey);
+    return { desc, source: typeof source === 'string' && source.trim() ? source : null };
+};
+
+export const cacheSynopsis = (workKey, desc, sourceLabel = null) => {
     if (!workKey || !desc) return;
     descriptionCache.set(workKey, desc);
-    localforage.setItem(`${SYNOPSIS_DB_PREFIX}${workKey}`, JSON.stringify({ ts: Date.now(), desc })).catch(() => { });
+    const hasSource = typeof sourceLabel === 'string' && sourceLabel.trim().length > 0;
+    if (hasSource) descriptionSourceCache.set(workKey, sourceLabel);
+    localforage.setItem(
+        `${SYNOPSIS_DB_PREFIX}${workKey}`,
+        JSON.stringify({ ts: Date.now(), desc, ...(hasSource ? { source: sourceLabel } : {}) })
+    ).catch(() => { });
 };
 
 export const TITLE_CASE_LOWER = new Set([
@@ -1022,13 +1163,39 @@ export const isCleanLibrarySubjectsEnabled = () => safeStorage.getItem('ole_clea
 
 export const isSynopsisCleanupEnabled = () => safeStorage.getItem('ole_clean_synopsis') !== 'false';
 
-export const cleanSynopsis = (rawDesc) => {
+// Google Books / Hardcover descriptions arrive either as raw HTML or as
+// HTML-escaped HTML (`&lt;b&gt;...&lt;/b&gt;`). Decode twice so double-escaped
+// entities settle into plain text before formatting is applied. `&amp;` is
+// decoded last so `&amp;lt;` becomes `&lt;` on pass 1 and `<` on pass 2.
+const decodeSynopsisEntities = (value) => {
+    if (typeof value !== 'string') return '';
+    return value
+        .replace(/&lt;/gi, '<')
+        .replace(/&gt;/gi, '>')
+        .replace(/&quot;/gi, '"')
+        .replace(/&apos;/gi, "'")
+        .replace(/&#39;/gi, "'")
+        .replace(/&nbsp;/gi, ' ')
+        .replace(/&mdash;/gi, '—')
+        .replace(/&ndash;/gi, '–')
+        .replace(/&hellip;/gi, '…')
+        .replace(/&#x([0-9a-f]+);/gi, (_fullMatch, hex) => {
+            const code = parseInt(hex, 16);
+            return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : '';
+        })
+        .replace(/&#(\d+);/g, (_fullMatch, dec) => {
+            const code = parseInt(dec, 10);
+            return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : '';
+        })
+        .replace(/&amp;/gi, '&');
+};
+
+export const cleanSynopsis = (rawDesc, sourceLabel = null) => {
     if (!rawDesc || typeof rawDesc !== 'string') return '';
     if (rawDesc === 'No synopsis available for this work.') {
         return `<span style="opacity: 0.7; font-style: italic;">No synopsis available for this work.</span>`;
     }
 
-    let text = rawDesc.trim();
     const tokens = [];
     const stashToken = (html) => {
         const idx = tokens.length;
@@ -1036,6 +1203,20 @@ export const cleanSynopsis = (rawDesc) => {
         return `\u0000SYN_TOK_${idx}\u0000`;
     };
     const isSafeHttpUrl = (url) => /^https?:\/\//i.test(String(url || '').trim());
+
+    // 0. Decode entities, then turn common Google Books HTML formatting into
+    // clean markdown/newlines BEFORE the markdown pipeline runs below.
+    let text = decodeSynopsisEntities(decodeSynopsisEntities(rawDesc.trim()));
+    text = text.replace(/<br\s*\/?>/gi, '\n');
+    text = text.replace(/<\/p>\s*<p[^>]*>/gi, '\n\n');
+    text = text.replace(/<\/?p[^>]*>/gi, '\n\n');
+    text = text.replace(/<(?:b|strong)\b[^>]*>([\s\S]*?)<\/(?:b|strong)>/gi, '**$1**');
+    text = text.replace(/<(?:i|em)\b[^>]*>([\s\S]*?)<\/(?:i|em)>/gi, '*$1*');
+    text = text.replace(/<li[^>]*>/gi, '\n• ');
+    text = text.replace(/<\/li>/gi, '\n');
+    text = text.replace(/<\/?(?:ul|ol)[^>]*>/gi, '\n');
+    // Strip every remaining raw tag except <a>...</a>, which Step 6 tokenizes safely.
+    text = text.replace(/<\/?(?!a\b)[a-z][^>]*>/gi, '');
 
     // 1. Strip Promotional / Spam Download Links & SEO spam tags
     text = text.replace(/(?:\*{0,2})[^*\n]*?\b(?:pdf|epub|download|free ebook|ebook)\b[^*\n]*?\[\s*https?:\/\/[^\]]+\]\([^\)]+\)\s*(?:\*{0,2})/gi, '');
@@ -1088,6 +1269,11 @@ export const cleanSynopsis = (rawDesc) => {
                 : `<div class="synopsis-source-badge">Source: ${escapeHTML(sourceName)}</div>`;
             text = text.replace(endWikiRegex, '').trim();
         }
+    }
+    // Provider-supplied source label (e.g. "Google Books" / "Hardcover") is
+    // the fallback only when the description itself carries no citation.
+    if (!sourceAttribution && sourceLabel) {
+        sourceAttribution = `<div class="synopsis-source-badge">Source: ${escapeHTML(sourceLabel)}</div>`;
     }
 
     // Replace reference links into safe stashed tokens

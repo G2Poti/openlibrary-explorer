@@ -23,7 +23,7 @@ import {
     updateToggleAllBtnState, renderResults, updateSelectionBar, isMobileViewport,
     syncSettingsCategoriesForMode, collapseMobileSidebarIfOpen, updateSwipeHintVisibility,
     selectionMode, selectedKeys, collapseSidebarForSearch,
-    refreshGridCardTags, lastMeasuredCardWidth, getGridCardWidth
+    refreshGridCardTags, lastMeasuredCardWidth, getGridCardWidth, updateCardTitleInGrid
 } from './app-ui.js';
 import {
     bumpTranslationGeneration, saveTranslationCacheTimer, translationQueue,
@@ -39,9 +39,24 @@ import {
 } from './storage-cache.js';
 import { fetchOpenLibrary, isApiBlocked, apiBlockResumeTime, apiTelemetry, fetchDiscoverBundleFromProxy } from './network-engine.js';
 import { DOM, RENDER_CHUNK, watchInputs, INPUT_IDS } from './dom.js';
-import { cleanSubjects, normalizeLanguageCode, escapeHTML, editionLangMatches, API_BASE, API_CONTACT_EMAIL, renderErrorHTML, isComposingEvent } from './utils.js';
+import { cleanSubjects, normalizeLanguageCode, escapeHTML, editionLangMatches, API_BASE, API_CONTACT_EMAIL, renderErrorHTML, isComposingEvent, langMapToAA } from './utils.js';
+import {
+    getSearchProviderSetting, isExternalEnrichmentEnabled, isWikidataTranslationEnabled,
+    getGoogleBooksApiKey, getHardcoverApiToken, getProviderCuratedTags,
+    isOpenLibraryWorkKey, sanitizeExternalHttpsUrl, clearEnrichmentCaches,
+    resetProviderCircuitBreakers, fetchWikidataBatchTitles, fetchGoogleBooksEnrichment,
+    searchGoogleBooks, searchHardcover
+} from './enrichment-providers.js';
 
 export const resolvedTitlesInActivePass = new Set();
+// Title-only Wikidata hits (localized title resolved, localized cover still
+// missing) are tracked here so the cover pipeline can fill them in later
+// without repeating the (already-successful) title lookup.
+export const titleOnlyNeedsCoverKeys = new Set();
+// Locked backend for the current search session. A fallback chosen on a fresh
+// search stays locked so "Find More Books" never mixes provider pages.
+export let activeSearchProvider = 'openlibrary';
+export let lastProviderHasMore = false;
 // Developer Cache Clear Protocol:
 // 1. Invalidates translation generation token to discard any in-flight background worker tasks
 // 2. Wipes RAM maps, clears translation queue, and rebuilds reverse index
@@ -80,6 +95,12 @@ export const clearTranslationAndCoverCache = async (e) => {
     setCachedTrendingBooks(null);
     setCachedGenreShelves(null);
     resolvedTitlesInActivePass.clear();
+    titleOnlyNeedsCoverKeys.clear();
+    // Phase 5: secondary-provider RAM/IDB caches and per-provider cooldowns
+    // must be wiped together with the OL translation/cover caches, otherwise
+    // stale synopses / trip breakers survive a "Clear Cache" reload.
+    try { clearEnrichmentCaches(); } catch { /* best-effort cleanup */ }
+    try { resetProviderCircuitBreakers(); } catch { /* best-effort cleanup */ }
 
     try {
         await localforage.removeItem('ole_translation_cache_v10');
@@ -107,13 +128,44 @@ export const appStates = {
 export const SORT_DEFAULTS = { relevance: 'desc', rating: 'desc', reviews: 'desc', editions: 'desc', new: 'desc', date: 'desc', random: 'desc' };
 // We no longer load from localStorage here because IndexedDB is asynchronous
 export function updateLibraryBadge() { DOM.savedCount.textContent = library.length; }
+// Sanitizes the optional { genres, moods, warnings } tag bundle from external
+// providers so a malformed import can never poison library filtering.
+const cleanSecondaryTags = (raw) => {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const cleanList = (value) => Array.isArray(value)
+        ? value.filter(item => typeof item === 'string' && item.trim()).map(item => item.trim())
+        : [];
+    return {
+        genres: cleanList(raw.genres),
+        moods: cleanList(raw.moods),
+        warnings: cleanList(raw.warnings)
+    };
+};
+// Sanitizes the optional provider rating bundle ({ average, count, source }).
+const cleanSecondaryRating = (raw) => {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const average = Number(raw.average);
+    const count = parseInt(raw.count, 10);
+    const source = typeof raw.source === 'string' ? raw.source.trim() : '';
+    return {
+        average: Number.isFinite(average) && average > 0 ? average : null,
+        count: Number.isFinite(count) && count > 0 ? count : 0,
+        source: source || null
+    };
+};
 export const createLibraryDoc = (bookData) => {
     let cleanKey = bookData.key || '';
-    if (cleanKey && !cleanKey.startsWith('/')) {
+    // Non-OL keys ('/gb/<id>', '/hc/<id>' and legacy 'gb:'/'hc:') are already
+    // canonical: never prepend a slash or they stop matching isLibraryWork().
+    const isExternalKey = /^(?:\/gb\/|\/hc\/|gb:|hc:)/i.test(String(cleanKey));
+    if (cleanKey && !cleanKey.startsWith('/') && !isExternalKey) {
         if (cleanKey.startsWith('OL') && cleanKey.endsWith('W')) cleanKey = `/works/${cleanKey}`;
         else if (cleanKey.startsWith('OL') && cleanKey.endsWith('M')) cleanKey = `/books/${cleanKey}`;
         else cleanKey = `/${cleanKey}`;
     }
+    const inferredSource = isOpenLibraryWorkKey(cleanKey) ? 'openlibrary'
+        : (/^(?:\/gb\/|gb:)/i.test(cleanKey) ? 'googlebooks'
+            : (/^(?:\/hc\/|hc:)/i.test(cleanKey) ? 'hardcover' : 'openlibrary'));
     const cleanCoverEdition = bookData.cover_edition_key ? String(bookData.cover_edition_key).replace(/^\/books\//, '') : null;
     const cleanCoverI = bookData.cover_i && parseInt(bookData.cover_i) > 0 ? parseInt(bookData.cover_i) : null;
     const rawLangs = Array.isArray(bookData.language)
@@ -139,7 +191,14 @@ export const createLibraryDoc = (bookData) => {
         ratings_average: bookData.ratings_average != null ? parseFloat(bookData.ratings_average) : null,
         ratings_count: parseInt(bookData.ratings_count) || 0,
         edition_count: parseInt(bookData.edition_count) || 1,
-        savedAt: parseInt(bookData.savedAt) || Date.now()
+        savedAt: parseInt(bookData.savedAt) || Date.now(),
+        // Optional hybrid fields — all null/omitted-safe for legacy bookmarks.
+        source: bookData.source || inferredSource,
+        external_cover_url: bookData.external_cover_url ? sanitizeExternalHttpsUrl(bookData.external_cover_url) : null,
+        external_url: bookData.external_url ? sanitizeExternalHttpsUrl(bookData.external_url) : null,
+        isbn_hint: bookData.isbn_hint || null,
+        secondary_tags: cleanSecondaryTags(bookData.secondary_tags),
+        secondary_rating: cleanSecondaryRating(bookData.secondary_rating)
     };
     cacheBookTokens(doc);
     return doc;
@@ -171,6 +230,10 @@ export const renderNextChunk = (isEditionsSort, filterLangAA) => {
     if (currentViewMode === 'search') {
         if (renderIndex < allDisplayedDocs.length) {
             DOM.loadMoreBtn.style.display = 'none'; // Still rendering current local batch
+        } else if (activeSearchProvider !== 'openlibrary') {
+            // External providers drive paging off their own hasMore flag
+            // (Google Books totalItems fluctuates between pages).
+            DOM.loadMoreBtn.style.display = lastProviderHasMore ? 'inline-block' : 'none';
         } else {
             DOM.loadMoreBtn.style.display = ((currentPage * lastFetchLimit) >= lastSearchTotalFound) ? 'none' : 'inline-block';
         }
@@ -180,12 +243,13 @@ export const renderNextChunk = (isEditionsSort, filterLangAA) => {
     updateToggleAllBtnState();
 };
 export const toggleLibrary = (bookData) => {
-    const idx = library.findIndex(b => b.key === bookData.key);
+    const cleanDoc = createLibraryDoc(bookData);
+    const idx = library.findIndex(b => b.key === cleanDoc.key);
     const wasRemoval = idx > -1;
     if (wasRemoval) {
         library.splice(idx, 1);
     } else {
-        library.push(createLibraryDoc(bookData));
+        library.push(cleanDoc);
     }
     setCachedSubjectCounts(null);
     setCachedLocalFilteredBooks(null);
@@ -196,7 +260,7 @@ export const toggleLibrary = (bookData) => {
     if (currentViewMode === 'library') {
         if (wasRemoval) {
             // In-place DOM removal: completely eliminates scroll jumping
-            const cardEl = DOM.grid.querySelector(`.book-card[data-key="${CSS.escape(bookData.key)}"]`);
+            const cardEl = DOM.grid.querySelector(`.book-card[data-key="${CSS.escape(cleanDoc.key)}"]`);
             if (cardEl) cardEl.remove();
 
             const filtered = getLocalFilteredBooks();
@@ -220,33 +284,52 @@ export const toggleLibrary = (bookData) => {
             applyLocalFilters();
         }
     }
-    // Background prefetch synopsis for newly added single book
-    if (!wasRemoval && bookData.key && typeof getCachedSynopsis === 'function' && !descriptionCache.has(bookData.key)) {
-        getCachedSynopsis(bookData.key).then(cached => {
-            if (!cached) {
-                const workUrl = typeof getWorkApiUrl === 'function' ? getWorkApiUrl(bookData.key) : `https://openlibrary.org${bookData.key}.json`;
-                if (workUrl) {
-                    fetchOpenLibrary(workUrl, { passType: 'work_detail' })
-                        .then(r => r.ok ? r.json() : null)
-                        .then(workData => {
-                            if (workData) {
-                                let desc = '';
-                                if (workData.description) {
-                                    desc = typeof workData.description === 'string' ? workData.description : (workData.description.value || '');
-                                }
-                                if (!desc && workData.notes) {
-                                    desc = typeof workData.notes === 'string' ? workData.notes : (workData.notes.value || '');
-                                }
-                                if (desc) {
-                                    cacheSynopsis(bookData.key, desc);
-                                } else if (workData.title || workData.key) {
-                                    cacheSynopsis(bookData.key, 'No synopsis available for this work.');
-                                }
-                            }
-                        })
-                        .catch(() => { });
+    // Background prefetch synopsis for newly added single book. Phase 4:
+    // Google Books (BYOK, zero OL queue cost) is tried first; Open Library is
+    // only consulted for genuine OL works when no external description was
+    // found. Non-OL keys never fire a guaranteed-404 work_detail request.
+    if (!wasRemoval && cleanDoc.key && typeof getCachedSynopsis === 'function' && !descriptionCache.has(cleanDoc.key)) {
+        Promise.resolve(getCachedSynopsis(cleanDoc.key)).then(cached => {
+            if (cached) return;
+            const fetchExternalSynopsis = async () => {
+                if (!isExternalEnrichmentEnabled() || !getGoogleBooksApiKey()) return null;
+                try {
+                    return await fetchGoogleBooksEnrichment(
+                        cleanDoc.title,
+                        cleanDoc.author_name && cleanDoc.author_name[0]
+                    );
+                } catch { return null; }
+            };
+            Promise.resolve(fetchExternalSynopsis()).then(res => {
+                if (res && res.coverUrl && !cleanDoc.cover_i && !cleanDoc.cover_edition_key && !cleanDoc.external_cover_url) {
+                    cleanDoc.external_cover_url = res.coverUrl;
+                    localforage.setItem('ole_bookmarks', library).catch(() => { });
                 }
-            }
+                if (res && res.description) {
+                    cacheSynopsis(cleanDoc.key, res.description, 'Google Books');
+                    return;
+                }
+                if (!isOpenLibraryWorkKey(cleanDoc.key)) return;
+                const workUrl = typeof getWorkApiUrl === 'function' ? getWorkApiUrl(cleanDoc.key) : '';
+                if (!workUrl) return;
+                return fetchOpenLibrary(workUrl, { passType: 'work_detail' })
+                    .then(r => r.ok ? r.json() : null)
+                    .then(workData => {
+                        if (!workData) return;
+                        let desc = '';
+                        if (workData.description) {
+                            desc = typeof workData.description === 'string' ? workData.description : (workData.description.value || '');
+                        }
+                        if (!desc && workData.notes) {
+                            desc = typeof workData.notes === 'string' ? workData.notes : (workData.notes.value || '');
+                        }
+                        if (desc) {
+                            cacheSynopsis(cleanDoc.key, desc);
+                        } else if (workData.title || workData.key) {
+                            cacheSynopsis(cleanDoc.key, 'No synopsis available for this work.');
+                        }
+                    });
+            }).catch(() => { });
         }).catch(() => { });
     }
     if (selectionMode) updateSelectionBar();
@@ -893,6 +976,27 @@ export function setupAutocomplete(inputId, listId, indicatorId, ghostId, isLocal
             renderLocalSuggestions(query);
             return;
         }
+        // External-only search modes never fire OL's /search/subjects.json:
+        // it would be a doomed call. Offer curated provider tags plus any
+        // subject already present in the user's own library instead.
+        const configuredSearchProvider = getSearchProviderSetting();
+        if (configuredSearchProvider === 'googlebooks' || configuredSearchProvider === 'hardcover') {
+            const tagNames = getProviderCuratedTags(configuredSearchProvider);
+            library.forEach(b => {
+                (b.subject || []).forEach(s => {
+                    const name = String(s || '').trim();
+                    if (name && !tagNames.some(t => t.toLowerCase() === name.toLowerCase())) tagNames.push(name);
+                });
+            });
+            currentMatches = (query.length === 0 ? tagNames : tagNames.filter(t => t.toLowerCase().includes(query)))
+                .slice(0, 10)
+                .map(name => ({ name }));
+            activeIndex = 0;
+            indicator.style.display = 'none';
+            indicator.classList.remove('blocked');
+            renderList();
+            return;
+        }
         if (query.length < 2) {
             list.style.display = 'none';
             indicator.style.display = 'none';
@@ -1344,6 +1448,9 @@ export const trimEditionPayload = (e) => ({
 //         (limit=1000&offset=100) to find deep classic editions without serial pagination roundtrips.
 export const fetchWorkEditions = async (workKey, targetLang, totalEditions = null, signal = null, priority = 'normal') => {
     if (!workKey) return null;
+    // Non-OL keys (/gb/..., /hc/..., legacy gb:/hc:) have no OL editions.json
+    // endpoint. Bail out before recording telemetry or firing a guaranteed 404.
+    if (!isOpenLibraryWorkKey(workKey)) return null;
     apiTelemetry.recordWorkTranslated();
     let allEntries = [];
     const preferCovers = isTranslateCoversEnabled();
@@ -1425,6 +1532,41 @@ export function getExplicitTargetLang() {
     return DOM.incLang && DOM.incLang.value ? DOM.incLang.value.trim().toLowerCase() : '';
 }
 let localFilterToken = 0;
+// Tier 2 localization: batch-resolve remaining OL work titles via Wikidata in
+// one (keyless) SPARQL call instead of firing editions.json per card. Skips
+// non-OL docs and anything already resolved by Tier 1 / the title cache.
+export const prewarmWikidataTranslations = async (docs, targetLang, preferCovers = false) => {
+    if (!isWikidataTranslationEnabled() || !targetLang || !Array.isArray(docs) || docs.length === 0) return new Map();
+    const pending = docs.filter(b => b && isOpenLibraryWorkKey(b.key)
+        && !translationCache.has(`${b.key}_${targetLang}`)
+        && needsTranslation(b, targetLang));
+    if (pending.length === 0) return new Map();
+    const byKey = new Map(pending.map(b => [b.key, b]));
+    let wdMap;
+    try {
+        wdMap = await fetchWikidataBatchTitles(pending.map(b => b.key), targetLang);
+    } catch { return new Map(); }
+    if (!wdMap || typeof wdMap.forEach !== 'function' || wdMap.size === 0) return new Map();
+    let resolved = 0;
+    wdMap.forEach((localizedTitle, workKey) => {
+        const title = String(localizedTitle || '').trim();
+        if (!title) return;
+        const doc = byKey.get(workKey);
+        if (!doc) return;
+        if (!shouldReplaceTitle(doc.original_title || doc.title, title)) return;
+        const cacheKey = `${workKey}_${targetLang}`;
+        // preserveCover: a title-only Wikidata hit must never delete an
+        // already-resolved localized cover from translationCoverCache.
+        setTranslationCache(cacheKey, title, null, null, { preserveCover: true });
+        if (preferCovers && !translationCoverCache.has(cacheKey)) titleOnlyNeedsCoverKeys.add(cacheKey);
+        doc.original_title = doc.original_title || doc.title;
+        doc.title = title;
+        updateCardTitleInGrid(workKey, title);
+        resolved++;
+    });
+    if (resolved > 0) saveTranslationCache();
+    return wdMap;
+};
 export const applyLocalFilters = async () => {
     const myFilterToken = ++localFilterToken;
     bumpSearchRequestToken(); // entering/using Library view cancels any in-flight search
@@ -1453,6 +1595,11 @@ export const applyLocalFilters = async () => {
                 if (cov && cov.cover_i && cov.cover_i > 0) b.cover_i = cov.cover_i;
             }
         });
+        // My Library never went through search.json, so Tier 1 cannot help:
+        // resolve remaining OL works in a single Wikidata batch first.
+        try {
+            await prewarmWikidataTranslations(filtered, targetLang, preferCovers);
+        } catch { /* best-effort batch fill-in */ }
         if (isSyncMode) {
             // SYNC Mode (blocking with live progress indicator)
             const docsToTranslate = filtered.filter(b => needsTranslation(b, targetLang));
@@ -1883,8 +2030,9 @@ export const renderDiscoverDashboard = async () => {
                         // Instant synchronous memory hit: no async sequencer yield needed
                         coversHtml += `<img class="shelf-book-cover" src="${cached}" data-cover-id="${cid}" alt="Cover" />`;
                     } else {
-                        // Pending img: the ordered loader assigns covers in order.
-                        coversHtml += `<img class="shelf-book-cover cover-pending" data-cover-id="${cid}" alt="Cover" />`;
+                        // Pending img: transparent 1x1 data URI avoids browser broken-PNG flash
+                        // while the ordered loader paints covers in reading order.
+                        coversHtml += `<img class="shelf-book-cover cover-pending" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" data-cover-id="${cid}" alt="" />`;
                     }
                 }
             });
@@ -2125,7 +2273,8 @@ export const renderDiscoverDashboard = async () => {
 export const cleanLibraryForExport = (books) => {
     return books.map(b => {
         let cleanKey = b.key || '';
-        if (cleanKey && !cleanKey.startsWith('/')) {
+        const isExternalKey = /^(?:\/gb\/|\/hc\/|gb:|hc:)/i.test(String(cleanKey));
+        if (cleanKey && !cleanKey.startsWith('/') && !isExternalKey) {
             if (cleanKey.startsWith('OL') && cleanKey.endsWith('W')) cleanKey = `/works/${cleanKey}`;
             else if (cleanKey.startsWith('OL') && cleanKey.endsWith('M')) cleanKey = `/books/${cleanKey}`;
             else cleanKey = `/${cleanKey}`;
@@ -2148,7 +2297,16 @@ export const cleanLibraryForExport = (books) => {
             ratings_average: b.ratings_average != null ? parseFloat(b.ratings_average) : null,
             ratings_count: parseInt(b.ratings_count) || 0,
             edition_count: parseInt(b.edition_count) || 1,
-            savedAt: parseInt(b.savedAt) || Date.now()
+            savedAt: parseInt(b.savedAt) || Date.now(),
+            // Hybrid round-trip fields. API keys / tokens are NEVER exported.
+            source: b.source || (isOpenLibraryWorkKey(cleanKey) ? 'openlibrary'
+                : (/^(?:\/gb\/|gb:)/i.test(cleanKey) ? 'googlebooks'
+                    : (/^(?:\/hc\/|hc:)/i.test(cleanKey) ? 'hardcover' : 'openlibrary'))),
+            external_cover_url: b.external_cover_url ? sanitizeExternalHttpsUrl(b.external_cover_url) : null,
+            external_url: b.external_url ? sanitizeExternalHttpsUrl(b.external_url) : null,
+            isbn_hint: b.isbn_hint || null,
+            secondary_tags: cleanSecondaryTags(b.secondary_tags),
+            secondary_rating: cleanSecondaryRating(b.secondary_rating)
         };
     });
 };
@@ -2205,10 +2363,15 @@ export const exportLibraryCSV = () => {
         str = str.replace(/"/g, '""');
         return `"${str}"`;
     };
-    const headers = ['key', 'title', 'original_title', 'author_name', 'cover_i', 'cover_edition_key', 'first_publish_year', 'ratings_average', 'ratings_count', 'edition_count', 'subject', 'place', 'person', 'language', 'savedAt'];
+    const headers = ['key', 'title', 'original_title', 'author_name', 'cover_i', 'cover_edition_key', 'first_publish_year', 'ratings_average', 'ratings_count', 'edition_count', 'subject', 'place', 'person', 'language', 'savedAt', 'Source', 'ExternalCoverUrl', 'ExternalUrl', 'IsbnHint', 'SecondaryTags', 'SecondaryRating'];
     const rows = [headers.join(',')];
     library.forEach(b => {
-        const cleanKey = b.key && !b.key.startsWith('/') && b.key.startsWith('OL') && b.key.endsWith('W') ? `/works/${b.key}` : b.key;
+        let cleanKey = b.key || '';
+        const isExternalKey = /^(?:\/gb\/|\/hc\/|gb:|hc:)/i.test(String(cleanKey));
+        if (cleanKey && !cleanKey.startsWith('/') && !isExternalKey) {
+            if (cleanKey.startsWith('OL') && cleanKey.endsWith('W')) cleanKey = `/works/${cleanKey}`;
+            else if (cleanKey.startsWith('OL') && cleanKey.endsWith('M')) cleanKey = `/books/${cleanKey}`;
+        }
         const cleanEdition = b.cover_edition_key ? String(b.cover_edition_key).replace(/^\/books\//, '') : '';
         rows.push([
             escapeCSV(cleanKey),
@@ -2225,7 +2388,13 @@ export const exportLibraryCSV = () => {
             escapeCSV(b.place),
             escapeCSV(b.person),
             escapeCSV(b.language),
-            escapeCSV(b.savedAt)
+            escapeCSV(b.savedAt),
+            escapeCSV(b.source),
+            escapeCSV(b.external_cover_url),
+            escapeCSV(b.external_url),
+            escapeCSV(b.isbn_hint),
+            escapeCSV(b.secondary_tags ? JSON.stringify(b.secondary_tags) : null),
+            escapeCSV(b.secondary_rating ? JSON.stringify(b.secondary_rating) : null)
         ].join(','));
     });
     downloadFile(rows.join('\n'), `openlibrary_backup_${new Date().toISOString().slice(0, 10)}.csv`, 'text/csv;charset=utf-8');
@@ -2309,6 +2478,13 @@ export const parseImportCSV = (csvText) => {
         const delimiter = str.includes(';') ? ';' : ',';
         return str.split(delimiter).map(s => s.trim()).filter(Boolean);
     };
+    const parseJsonField = (str) => {
+        if (!str) return null;
+        try {
+            const value = JSON.parse(str);
+            return (value && typeof value === 'object' && !Array.isArray(value)) ? value : null;
+        } catch { return null; }
+    };
 
     for (let r = 1; r < rows.length; r++) {
         const row = rows[r];
@@ -2327,6 +2503,14 @@ export const parseImportCSV = (csvText) => {
         const rawPerson = getCol(row, 'person', 'persons', 'characters');
         const rawLang = getCol(row, 'language', 'languages', 'lang', 'langs');
         const rawSavedAt = getCol(row, 'savedat', 'saved_at', 'date_added', 'added_at', 'created_at');
+        // Optional trailing hybrid columns. Old CSVs simply have no such
+        // headers, so getCol returns '' and every field falls back cleanly.
+        const rawSource = getCol(row, 'source', 'provider');
+        const rawExternalCover = getCol(row, 'externalcoverurl', 'external_cover_url');
+        const rawExternalUrl = getCol(row, 'externalurl', 'external_url');
+        const rawIsbnHint = getCol(row, 'isbnhint', 'isbn_hint', 'isbn');
+        const rawSecondaryTags = getCol(row, 'secondarytags', 'secondary_tags');
+        const rawSecondaryRating = getCol(row, 'secondaryrating', 'secondary_rating');
 
         if (rawKey || rawTitle) {
             result.push({
@@ -2344,7 +2528,13 @@ export const parseImportCSV = (csvText) => {
                 place: parseList(rawPlace),
                 person: parseList(rawPerson),
                 language: parseList(rawLang),
-                savedAt: parseInt(rawSavedAt) || Date.now()
+                savedAt: parseInt(rawSavedAt) || Date.now(),
+                source: rawSource || undefined,
+                external_cover_url: rawExternalCover || null,
+                external_url: rawExternalUrl || null,
+                isbn_hint: rawIsbnHint || null,
+                secondary_tags: parseJsonField(rawSecondaryTags),
+                secondary_rating: parseJsonField(rawSecondaryRating)
             });
         }
     }
@@ -2542,6 +2732,30 @@ export let activeSort = 'relevance';
 export let lastSearchTimingHTML = '';
 export let fetchTimerInterval = null;
 export const performSearch = async (isLoadMore = false) => {
+    // Single criteria snapshot shared by Open Library and BYOK backends.
+    const providerParams = {
+        globalQuery: DOM.globalSearchInput ? DOM.globalSearchInput.value.trim() : '',
+        incTitle: DOM.incTitle.value.trim(),
+        incAuthor: DOM.incAuthor.value.trim(),
+        incSubjects: tagManagerInc.getTags(),
+        excSubjects: tagManagerExc.getTags(),
+        incLang: DOM.incLang.value.trim(),
+        incPlace: DOM.incPlace.value.trim(),
+        incPerson: DOM.incPerson.value.trim(),
+        sort: DOM.sort.value,
+        minYear: DOM.minY.value.trim(),
+        maxYear: DOM.maxY.value.trim(),
+        minStarRating: parseFloat(DOM.minStarRating.value) || 0,
+        minRatings: parseInt(DOM.minRatings.value) || 0
+    };
+    // Lock the backend on a fresh search so "Find More Books" keeps paging
+    // the same provider even if OL's cooldown expires mid-session.
+    if (!isLoadMore) {
+        const configuredProvider = getSearchProviderSetting();
+        activeSearchProvider = (configuredProvider === 'googlebooks' || configuredProvider === 'hardcover')
+            ? configuredProvider : 'openlibrary';
+        lastProviderHasMore = false;
+    }
     if (!isLoadMore) collapseMobileSidebarIfOpen();
     resolvedTitlesInActivePass.clear();
     if (currentViewMode === 'library') return;
@@ -2611,10 +2825,23 @@ export const performSearch = async (isLoadMore = false) => {
         const needsPerson = !!(DOM.incPerson.value.trim() || DOM.excPerson.value.trim());
         const searchFields = [
             'key', 'title', 'author_name', 'cover_i', 'first_publish_year', 'subject',
-            'edition_count', 'ratings_average', 'ratings_count', 'cover_edition_key', 'language'
+            'edition_count', 'ratings_average', 'ratings_count', 'cover_edition_key',
+            'language', 'lending_identifier_s'
         ];
         if (needsPlace) searchFields.push('place');
         if (needsPerson) searchFields.push('person');
+        // Tier 1 localization: OL's native search.json editions projection
+        // carries localized titles/covers inside the SAME response (0 extra
+        // HTTP requests). Never add 'isbn' here — classics return hundreds of
+        // ISBNs per doc and the payload explodes / gateway-times-out.
+        const explicitTargetLang = getExplicitTargetLang();
+        if (DOM.translateToggle && DOM.translateToggle.checked && explicitTargetLang) {
+            const iso2 = langMapToAA[normalizeLanguageCode(explicitTargetLang)];
+            if (iso2 && /^[a-z]{2,3}$/i.test(iso2)) {
+                activeQueryParams.set('lang', iso2);
+                searchFields.push('editions,editions.key,editions.title,editions.language,editions.cover_i');
+            }
+        }
 
         activeQueryParams.append('fields', searchFields.join(','));
         activeQueryParams.append('contact', API_CONTACT_EMAIL);
@@ -2654,7 +2881,143 @@ export const performSearch = async (isLoadMore = false) => {
     let processingTime = 0;
     let renderTime = 0;
     const totalStartTime = performance.now();
+    const providerLabel = (name) => name === 'googlebooks' ? 'Google Books' : 'Hardcover';
+    const chooseFallbackProvider = () => {
+        if (getHardcoverApiToken()) {
+            return { name: 'hardcover', reason: 'Open Library unavailable — showing Hardcover fallback results' };
+        }
+        if (getGoogleBooksApiKey()) {
+            return { name: 'googlebooks', reason: 'Open Library rate-limited — showing Google Books fallback results' };
+        }
+        return null;
+    };
+    const showCooldownWithoutFallback = () => {
+        clearInterval(fetchTimerInterval);
+        DOM.grid.innerHTML = '';
+        DOM.status.innerHTML = renderErrorHTML(
+            'API Cooldown Active',
+            'OpenLibrary has temporarily blocked requests. Please wait 5 minutes before trying again.',
+            'Tip: add a free Google Books API key or a Hardcover token in Settings → Advanced → Hybrid & Providers to keep finding books during the cooldown.'
+        );
+        DOM.status.style.display = 'block';
+        DOM.resultsMeta.style.display = 'none';
+        DOM.fetchStatus.textContent = '';
+        checkInputs();
+        DOM.btn.textContent = 'Find Books';
+        DOM.loadMoreBtn.disabled = false;
+        DOM.loadMoreBtn.textContent = 'Find More Books';
+    };
+    const runExternalSearch = async (providerName, page, limit, signal, fallbackReason = null) => {
+        const label = providerLabel(providerName);
+        clearInterval(fetchTimerInterval);
+        // network-engine paints a red cooldown box into DOM.status before it
+        // throws — wipe it so fallback results aren't prefixed by an error.
+        DOM.status.innerHTML = '';
+        DOM.status.style.display = 'none';
+        DOM.fetchStatus.textContent = `Querying ${label}...`;
+        fetchTimerInterval = setInterval(() => {
+            DOM.fetchStatus.textContent = `Querying ${label}...`;
+        }, 100);
+        let result;
+        try {
+            result = providerName === 'googlebooks'
+                ? await searchGoogleBooks(providerParams, page, limit, signal)
+                : await searchHardcover(providerParams, page, limit, signal);
+        } catch (err) {
+            clearInterval(fetchTimerInterval);
+            if (requestToken !== searchRequestToken) return;
+            const code = err && err.code;
+            if (code === 'MISSING_GBOOKS_KEY' || code === 'MISSING_HARDCOVER_TOKEN') {
+                DOM.status.innerHTML = renderErrorHTML(
+                    `${label} Key Required`,
+                    (err && err.message) || `Add your ${label} credentials to use this search backend.`,
+                    'Open Settings → Advanced → Hybrid & Providers. Keys and tokens stay in your browser only and are never exported.'
+                );
+            } else {
+                DOM.status.innerHTML = renderErrorHTML(
+                    `${label} Search Failed`,
+                    (err && err.message) || `The ${label} search request failed.`,
+                    'Try again shortly, or switch back to Open Library in Settings → Advanced → Hybrid & Providers.'
+                );
+            }
+            DOM.status.style.display = 'block';
+            DOM.grid.innerHTML = '';
+            DOM.resultsMeta.style.display = 'none';
+            DOM.fetchStatus.textContent = '';
+            checkInputs();
+            DOM.btn.textContent = 'Find Books';
+            DOM.loadMoreBtn.disabled = false;
+            DOM.loadMoreBtn.textContent = 'Find More Books';
+            return;
+        }
+        clearInterval(fetchTimerInterval);
+        if (requestToken !== searchRequestToken || (signal && signal.aborted)) return;
+        const procStartTime = performance.now();
+        // Google Books caps maxResults at 40 — keep Load More's startIndex
+        // aligned with the limit the provider actually used.
+        lastFetchLimit = result.effectiveLimit || limit;
+        lastProviderHasMore = !!result.hasMore;
+        setLastSearchTotalFound(result.numFound || 0);
+        currentTotalHidden = 0;
+        const rawDocs = (result.docs || []).map(d => {
+            d.original_title = d.title;
+            if (d.subject) d.subject = cleanSubjects(d.subject);
+            return d;
+        });
+        const newStartIdx = allDisplayedDocs.length;
+        setAllDisplayedDocs(allDisplayedDocs.concat(rawDocs));
+        processingTime = (performance.now() - procStartTime) / 1000;
+        const renderStartTime = performance.now();
+        renderResults(rawDocs.length, lastSearchTotalFound, isLoadMore, 0, newStartIdx, false);
+        DOM.loadMoreBtn.style.display = lastProviderHasMore ? 'inline-block' : 'none';
+        if (result.note && DOM.sortNote) {
+            DOM.sortNote.textContent = result.note;
+            DOM.sortNote.style.display = 'block';
+        }
+        renderTime = (performance.now() - renderStartTime) / 1000;
+        queryTime = Math.max(0, (performance.now() - fetchStartTime) / 1000 - processingTime - renderTime);
+        const totalTime = (performance.now() - totalStartTime) / 1000;
+        apiTelemetry.recordSearchBenchmark(totalTime, queryTime, processingTime, renderTime);
+        DOM.fetchStatus.innerHTML = `<span style="font-size: 0.85rem; font-weight: 700;">${totalTime.toFixed(1)}s</span>`;
+        if (fallbackReason && DOM.fetchStatus) {
+            const notice = document.createElement('div');
+            notice.className = 'provider-fallback-notice';
+            notice.textContent = fallbackReason;
+            notice.style.cssText = 'font-size: 0.8rem; font-weight: 500; opacity: 0.85; margin-left: 8px;';
+            DOM.fetchStatus.appendChild(notice);
+        }
+        setTimeout(() => {
+            if (requestToken !== searchRequestToken) return;
+            DOM.fetchStatus.style.opacity = '0';
+            setTimeout(() => {
+                if (requestToken !== searchRequestToken) return;
+                DOM.fetchStatus.innerHTML = '';
+                DOM.fetchStatus.style.opacity = '';
+                DOM.totalCount.style.cursor = 'help';
+            }, 1000);
+        }, 3000);
+    };
     try {
+        // A manually selected secondary provider (or one locked in by an
+        // earlier fallback) bypasses Open Library entirely on every page.
+        if (activeSearchProvider === 'googlebooks' || activeSearchProvider === 'hardcover') {
+            await runExternalSearch(activeSearchProvider, currentPage, lastFetchLimit, searchAbortController.signal);
+            return;
+        }
+        const configuredProvider = getSearchProviderSetting();
+        // Pre-flight cooldown check: never queue a doomed OL request.
+        const storedResumeTime = parseInt(safeStorage.getItem('ole_api_block_resume_time') || '0', 10);
+        const isOlBlockedNow = isApiBlocked || (Number.isFinite(storedResumeTime) && Date.now() < storedResumeTime);
+        if (configuredProvider === 'hybrid' && isOlBlockedNow) {
+            const fallback = chooseFallbackProvider();
+            if (fallback) {
+                activeSearchProvider = fallback.name;
+                await runExternalSearch(fallback.name, currentPage, lastFetchLimit, searchAbortController.signal, fallback.reason);
+            } else {
+                showCooldownWithoutFallback();
+            }
+            return;
+        }
         const response = await fetchOpenLibrary(`${API_BASE}?${activeQueryParams.toString()}`, { passType: 'search', signal: searchAbortController.signal });
         if (!response.ok) throw new Error(`HTTP Error ${response.status}`);
         const data = await response.json();
@@ -2670,12 +3033,48 @@ export const performSearch = async (isLoadMore = false) => {
             DOM.fetchStatus.textContent = `Processing results... (${elapsed}s)`;
         }, 100);
         setLastSearchTotalFound(data.numFound || 0);
+        const explicitTargetLang = getExplicitTargetLang();
+        const isTransEnabled = DOM.translateToggle && DOM.translateToggle.checked;
         const rawDocs = data.docs || [];
         lastRawFetchedCount = rawDocs.length;
         apiTelemetry.recordSearchDocs(rawDocs.length);
         rawDocs.forEach(d => {
             d.original_title = d.title;
             if (d.subject) d.subject = cleanSubjects(d.subject);
+            // Borrowable Internet Archive scans often omit cover_i/cover_edition_key
+            // even though Open Library renders their cover via archive.org/services/img/<id>.
+            if (!d.cover_i && !d.cover_edition_key && !d.external_cover_url && typeof d.lending_identifier_s === 'string') {
+                const iaId = d.lending_identifier_s.trim();
+                if (/^[A-Za-z0-9._-]+$/.test(iaId)) {
+                    d.external_cover_url = `https://archive.org/services/img/${encodeURIComponent(iaId)}`;
+                }
+            }
+            // Tier 1: this very search.json response already carries the
+            // lang=<iso2> edition projection — no editions.json waterfall.
+            if (isTransEnabled && explicitTargetLang && d.editions && Array.isArray(d.editions.docs) && d.editions.docs.length > 0) {
+                const edList = d.editions.docs;
+                let ed = edList.find(e => {
+                    if (!e || !e.title) return false;
+                    if (!Array.isArray(e.language) || e.language.length === 0) return false;
+                    return e.language.some(l => editionLangMatches(typeof l === 'string' ? l : (l.key || ''), explicitTargetLang));
+                });
+                // With lang= applied OL may omit edition.language entirely;
+                // the first well-titled projected edition is then the match.
+                if (!ed) ed = edList.find(e => e && e.title);
+                if (ed) {
+                    const edTitle = String(ed.title).trim();
+                    if (shouldReplaceTitle(d.title, edTitle) && !isDuplicateTitle(edTitle, d.key, explicitTargetLang)) {
+                        d.original_title = d.original_title || d.title;
+                        d.title = edTitle;
+                        const edCover = parseInt(ed.cover_i, 10) > 0 ? parseInt(ed.cover_i, 10) : null;
+                        if (isTranslateCoversEnabled() && edCover) d.cover_i = edCover;
+                        const cacheKey = `${d.key}_${explicitTargetLang}`;
+                        setTranslationCache(cacheKey, edTitle, edCover, ed.key || null);
+                        resolvedTitlesInActivePass.add(cacheKey);
+                        saveTranslationCache();
+                    }
+                }
+            }
         });
         const docs = deduplicateSearchDocs(rawDocs, isLoadMore ? allDisplayedDocs : []);
         const filteredDocs = docs.filter(b => {
@@ -2687,9 +3086,16 @@ export const performSearch = async (isLoadMore = false) => {
         });
         const hiddenInBatch = docs.length - filteredDocs.length;
         currentTotalHidden += hiddenInBatch;
-        // Translation Sub-step inside Processing
-        const targetLang = getExplicitTargetLang();
-        const isTransEnabled = DOM.translateToggle && DOM.translateToggle.checked;
+        // Tier 2: one batched Wikidata SPARQL call for the remaining misses,
+        // BEFORE any per-book editions.json Pass 1 / Pass 2 waterfall.
+        if (isTransEnabled && explicitTargetLang) {
+            try {
+                await prewarmWikidataTranslations(filteredDocs, explicitTargetLang, isTranslateCoversEnabled());
+            } catch { /* best-effort batch fill-in */ }
+            if (requestToken !== searchRequestToken) return;
+        }
+        // Translation Sub-step inside Processing (remaining OL works only)
+        const targetLang = explicitTargetLang;
         // Gated on an explicit language filter: with no filter set the titles
         // are already canonical and any swap pass only degrades them.
         if (isTransEnabled && targetLang) {
@@ -2865,6 +3271,28 @@ export const performSearch = async (isLoadMore = false) => {
     } catch (error) {
         // A newer search superseded this failure -- its UI is the current one.
         if (requestToken !== searchRequestToken || (error && error.name === 'AbortError')) return;
+        // Hybrid resilience: OL failures / cooldowns fall back to a configured
+        // secondary backend. Lock it for this session so Load More stays there.
+        const errText = String((error && error.message) || '');
+        const isRateLimitFailure = isApiBlocked || /HTTP Error (429|403)|API Blocked|cooldown period/i.test(errText);
+        const isFallbackableFailure = isRateLimitFailure
+            || /HTTP Error (500|502|503|504|522|524)/.test(errText)
+            || /failed to fetch/i.test(errText);
+        if (isFallbackableFailure && getSearchProviderSetting() === 'hybrid') {
+            const fallback = chooseFallbackProvider();
+            if (fallback) {
+                activeSearchProvider = fallback.name;
+                const reason = isRateLimitFailure
+                    ? fallback.reason
+                    : `Open Library unavailable — showing ${providerLabel(fallback.name)} fallback results`;
+                await runExternalSearch(fallback.name, currentPage, lastFetchLimit, searchAbortController.signal, reason);
+                return;
+            }
+            if (isApiBlocked || /cooldown/i.test(errText)) {
+                showCooldownWithoutFallback();
+                return;
+            }
+        }
         clearInterval(fetchTimerInterval);
         DOM.fetchStatus.textContent = '';
         DOM.fetchStatus.style.opacity = ''; // Reset opacity state on error
