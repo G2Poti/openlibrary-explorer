@@ -2030,9 +2030,9 @@ export const renderDiscoverDashboard = async () => {
                         // Instant synchronous memory hit: no async sequencer yield needed
                         coversHtml += `<img class="shelf-book-cover" src="${cached}" data-cover-id="${cid}" alt="Cover" />`;
                     } else {
-                        // Pending img: transparent 1x1 data URI avoids browser broken-PNG flash
-                        // while the ordered loader paints covers in reading order.
-                        coversHtml += `<img class="shelf-book-cover cover-pending" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" data-cover-id="${cid}" alt="" />`;
+                        // No src + empty alt avoids broken-PNG icons and Gecko's async
+                        // data-URI load event race with streamOneCover.
+                        coversHtml += `<img class="shelf-book-cover cover-pending" data-cover-id="${cid}" alt="" />`;
                     }
                 }
             });

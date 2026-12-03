@@ -377,7 +377,10 @@ export const bumpTranslationGeneration = () => { translationGenerationToken++; }
 // misses or fails — this only ever swaps in something faster when it hits.
 export const COVER_CACHE_TTL = 30 * 24 * 60 * 60 * 1000; // 30 days
 export const COVER_DB_PREFIX = 'ole_cover_v1_';
-export const COVER_404_DB_PREFIX = 'ole_cover_404_';
+// Bumped to v2 to automatically invalidate any covers falsely negative-cached
+// by Gecko's 1x1 data-URI placeholder load-event race in v1.9.
+export const COVER_404_DB_PREFIX = 'ole_cover_404_v2_';
+const LEGACY_COVER_404_DB_PREFIX = 'ole_cover_404_';
 export const coverFetchInFlight = new Set();
 export const coverMemoryCache = new Map();
 export const cover404MemoryCache = new Map(); // coverId -> { ts, reason: '404' | 'empty_placeholder' }
@@ -660,7 +663,7 @@ export const clearCoverStore = async () => {
         if (typeof localforage.keys === 'function') {
             const allKeys = await localforage.keys();
             for (const k of allKeys) {
-                if (k.startsWith(COVER_DB_PREFIX) || k.startsWith(COVER_404_DB_PREFIX)) {
+                if (k.startsWith(COVER_DB_PREFIX) || k.startsWith(COVER_404_DB_PREFIX) || k.startsWith(LEGACY_COVER_404_DB_PREFIX)) {
                     await localforage.removeItem(k).catch(() => {});
                 }
             }
@@ -922,22 +925,33 @@ const streamOneCover = async (img, cleanId) => {
             clearTimeout(safetyTimer);
             resolve(ok);
         };
-        const onLoad = () => finish(true);
-        const onError = () => finish(false);
+        const onLoad = () => {
+            // Ignore any stale load event from a prior placeholder/data URI
+            // (Gecko dispatches data: image load events asynchronously).
+            const cur = img.currentSrc || img.getAttribute('src') || '';
+            if (cur.startsWith('data:image/gif')) return;
+            finish(true);
+        };
+        const onError = () => {
+            const cur = img.currentSrc || img.getAttribute('src') || '';
+            if (cur.startsWith('data:image/gif')) return;
+            finish(false);
+        };
         const safetyTimer = setTimeout(() => finish(false), 15000);
-        img.addEventListener('load', onLoad, { once: true });
-        img.addEventListener('error', onError, { once: true });
+        img.addEventListener('load', onLoad);
+        img.addEventListener('error', onError);
         img.crossOrigin = 'anonymous';
-        img.alt = 'Cover Image';
         img.src = url;
     });
 
     if (streamed) {
-        if (img.naturalWidth <= 1 && img.naturalHeight <= 1) {
+        const loadedSrc = img.currentSrc || img.getAttribute('src') || '';
+        if (!loadedSrc.startsWith('data:') && img.naturalWidth <= 1 && img.naturalHeight <= 1) {
             rememberCoverNegative(cleanId, 'empty_placeholder');
             replaceWithNoCover(img);
             return;
         }
+        img.alt = 'Cover Image';
         img.classList.remove('cover-pending', 'cover-loading');
         enqueueCoverArchive(cleanId, url);
         return;
@@ -977,11 +991,14 @@ export const loadOneCover = async (img) => {
         img.referrerPolicy = 'no-referrer';
         img.onload = () => {
             if (!img.isConnected) return;
-            if (img.naturalWidth <= 1 && img.naturalHeight <= 1) {
+            const loadedSrc = img.currentSrc || img.getAttribute('src') || '';
+            if (loadedSrc.startsWith('data:image/gif')) return;
+            if (!loadedSrc.startsWith('data:') && img.naturalWidth <= 1 && img.naturalHeight <= 1) {
                 rememberCoverNegative(cleanId, 'empty_placeholder');
                 replaceWithNoCover(img);
                 return;
             }
+            img.alt = 'Cover Image';
             img.classList.remove('cover-pending', 'cover-loading');
             img.classList.add('cover-fresh');
         };
@@ -989,9 +1006,9 @@ export const loadOneCover = async (img) => {
             rememberCoverNegative(cleanId, '404');
             replaceWithNoCover(img);
         };
-        img.alt = 'Cover Image';
         img.src = cleanId;
-        img.classList.remove('cover-pending', 'cover-loading');
+        img.classList.remove('cover-pending');
+        img.classList.add('cover-loading');
         return;
     }
 

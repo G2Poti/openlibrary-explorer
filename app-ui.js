@@ -422,9 +422,9 @@ export const buildCard = (b, isEditionsSort, filterLangAA) => {
         const externalCoverUrl = escapeHTML(String(coverId));
         cover = `<img src="${externalCoverUrl}" data-cover-id="${coverIdAttr}" class="book-cover" alt="Cover Image" loading="lazy" decoding="async" referrerpolicy="no-referrer" onerror="this.onerror=null; this.parentElement.innerHTML='<div class=\\'no-cover\\'>No Cover</div>';">`;
     } else if (coverId) {
-        // Transparent 1x1 GIF + empty alt prevents Chromium from flashing a broken-PNG
-        // icon while the progressive cover pipeline streams images in reading order.
-        cover = `<img class="book-cover cover-pending" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" data-cover-id="${coverIdAttr}" alt="" decoding="async">`;
+        // No src attribute + empty alt prevents both broken-PNG icons and
+        // Firefox/Gecko's async data-URI load event race against streamOneCover.
+        cover = `<img class="book-cover cover-pending" data-cover-id="${coverIdAttr}" alt="" decoding="async">`;
     } else {
         cover = canResolveCover
             ? `<div class="cover-loading-placeholder" aria-hidden="true"></div>`

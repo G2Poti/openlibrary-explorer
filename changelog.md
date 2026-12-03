@@ -1,6 +1,14 @@
 # Open Library Catalog - Project Changelog & Revision History
 
-## Version 1.9 - Hybrid Backend, Zero-Waterfall Localization, Archive.org Scan Covers & Proxy Overhaul (Current)
+## Version 1.9a - Firefox / Gecko Cover Loading Race Hotfix (Current)
+
+- **Firefox Android "All No Cover" Race Fix (`app-ui.js`, `book-features.js`, `storage-cache.js`):** Removed the initial `1×1` transparent `data:image/gif` `src` from pending cover `<img>` tags while keeping `alt=""` to prevent broken-image icons. On Gecko (Firefox), inline `data:` URI `load` events fire asynchronously on a later event-loop turn, racing `streamOneCover`'s `load` listener after `img.src` was swapped to the real cover URL and tripping the `naturalWidth <= 1 && naturalHeight <= 1` empty-placeholder guard across entire search batches (~75% of searches on Firefox Android).
+- **Defensive Load Guards & Shimmer Continuity (`storage-cache.js`, `style.css`):** Hardened `streamOneCover` and `loadOneCover` to ignore stale `data:image/gif` `load`/`error` events, guard the `1×1` placeholder check against `data:` URIs, and defer setting `img.alt = 'Cover Image'` until load completion. Extended the shimmer placeholder styles to match `img.cover-loading` alongside `img.cover-pending`.
+- **Automatic Negative-Cache Self-Healing (`storage-cache.js`):** Bumped `COVER_404_DB_PREFIX` from `ole_cover_404_` to `ole_cover_404_v2_` (while still removing legacy keys in `clearCoverStore`) so any covers falsely negative-cached on Firefox during `v1.9` recover automatically without requiring a manual cache clear.
+
+---
+
+## Version 1.9 - Hybrid Backend, Zero-Waterfall Localization, Archive.org Scan Covers & Proxy Overhaul
 
 - **Hybrid Multi-Provider Architecture (`enrichment-providers.js`):** Added an isolated secondary-provider engine supporting **Wikidata SPARQL** (keyless), **Google Books** (BYOK API key), and **Hardcover GraphQL** (direct browser CORS + BYOK Bearer token) with in-flight request deduplication, bounded LRU caches, a 2-slot Google Books concurrency queue, and independent per-provider circuit breakers that never trip Open Library's 5-minute cooldown. Strictly gates background Google Books requests on a configured API key so keyless profiles never trigger `429` bursts.
 - **Two-Tier Zero-Waterfall Localization:**

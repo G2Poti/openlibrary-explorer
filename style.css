@@ -7990,7 +7990,9 @@ body.shortcuts-modal-open main.results {
 
 /* Stylish pending cover placeholder (replaces broken-PNG flash while covers queue) */
 img.book-cover.cover-pending,
+img.book-cover.cover-loading,
 img.cover-pending,
+img.cover-loading,
 .cover-loading-placeholder {
     display: block;
     width: 100%;
@@ -8012,8 +8014,10 @@ img.cover-pending,
 }
 
 .shelf-covers img.cover-pending,
+.shelf-covers img.cover-loading,
 .book-grid.list-view .cover-loading-placeholder,
-.book-grid.list-view img.cover-pending {
+.book-grid.list-view img.cover-pending,
+.book-grid.list-view img.cover-loading {
     min-height: 0;
 }
 
@@ -8023,6 +8027,7 @@ img.cover-pending,
 }
 
 body.reduce-animations img.cover-pending,
+body.reduce-animations img.cover-loading,
 body.reduce-animations .cover-loading-placeholder {
     animation: none !important;
     background: var(--sidebar-bg);
@@ -8030,6 +8035,7 @@ body.reduce-animations .cover-loading-placeholder {
 
 @media (prefers-reduced-motion: reduce) {
     img.cover-pending,
+    img.cover-loading,
     .cover-loading-placeholder {
         animation: none !important;
         background: var(--sidebar-bg);
