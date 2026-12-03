@@ -1,6 +1,12 @@
 # Open Library Catalog - Project Changelog & Revision History
 
-## Version 1.9c - Guarded Hover-to-Prefetch & Instant Details Drawer Covers (Current)
+## Version 1.9d - Mobile Settings Sheet Bottom Chin Trim (Current)
+
+- **Mobile Settings Bottom Padding (`style.css`):** Trimmed `.settings-dropdown` mobile bottom padding from `max(2.5rem, calc(env(safe-area-inset-bottom) + 2rem))` (`40px` dead chin when `env(safe-area-inset-bottom)` is `0px`) to `calc(0.85rem + env(safe-area-inset-bottom, 0px))` so the version footer sits cleanly balanced with the top padding while still honoring device safe-area insets.
+
+---
+
+## Version 1.9c - Guarded Hover-to-Prefetch & Instant Details Drawer Covers
 
 - **Guarded Desktop Hover-to-Prefetch (`app-ui.js`, `book-features.js`):** Added an unobtrusive hover-to-prefetch pipeline for the Details Drawer on `#bookGrid` and `#discoverDashboard` cards. Strictly guarded for desktop mouse pointers (`pointerType === 'mouse'`) with a `300ms` dwell timer, immediate cancellation on `pointerout` or scroll, modal/selection-mode suppression, session deduplication (cleared alongside cache resets), single-flight concurrency cap, and idle-queue-only Open Library gating (`fetchOpenLibrary.isQueueIdle()` + `!isApiBlocked`). Offloads to Hardcover (warming synopsis + Genres/Moods/Content Warnings/rating) and Google Books when configured with zero Open Library queue cost, and preserves any in-flight hover prefetch when clicking the same card so `openDetailsDrawer` coalesces cleanly onto the existing request.
 - **Instant Details Drawer Mini Cover Reuse (`app-ui.js`):** Fixed `openDetailsDrawer` stripping `crossorigin` from cloned Open Library card covers (which switched them to `no-cors` mode and busted the browser's CORS image cache, forcing a full network re-fetch on open). The drawer now resolves from the active visible grid first, checks RAM `getCoverFromMemory(...)` (`blob:` URL) for instant 0ms painting, preserves `crossOrigin = 'anonymous'` before `src` for Open Library/proxy covers (and `referrerPolicy = 'no-referrer'` for external third-party covers), and renders with `loading="eager"` and `decoding="sync"`.
