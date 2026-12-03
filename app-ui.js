@@ -1581,6 +1581,7 @@ export const collapseMobileSidebarIfOpen = () => {
     const container = document.querySelector('.app-container');
     const backdrop = document.getElementById('mobileSidebarBackdrop');
     if (container && !container.classList.contains('sidebar-collapsed')) {
+        clearSwipeHintNudge();
         container.classList.add('sidebar-collapsed');
         if (backdrop) backdrop.classList.remove('active');
         if (typeof updateSwipeHintState === 'function') updateSwipeHintState();
@@ -1799,7 +1800,7 @@ export const applySidebarSide = (side, save = false) => {
     // Clean up state that assumes a specific side before the geometry below
     // re-reads the new class: close floating rail popovers and collapse an
     // open mobile sidebar so nothing is left half-transitioned across sides.
-    closeAllRailPopovers();
+    closeAllRailPopovers(true);
     collapseMobileSidebarIfOpen();
     relocateSidebarToggleForSide();
     updateSwipeHintState();
@@ -2069,6 +2070,29 @@ export const applyMobileLegacyLayout = (enabled) => {
     }
     syncMobileEarOffset();
     updateSwipeHintState();
+    if (enabled) {
+        armInitialSwipeHintNudge();
+    } else {
+        const hintEl = document.getElementById('mobileSidebarSwipeHint');
+        if (hintEl) hintEl.classList.remove('swipe-hint-nudge');
+    }
+};
+let swipeHintNudgeArmedOnce = false;
+const clearSwipeHintNudge = () => {
+    swipeHintNudgeArmedOnce = true;
+    const hint = document.getElementById('mobileSidebarSwipeHint');
+    if (hint) hint.classList.remove('swipe-hint-nudge');
+};
+const armInitialSwipeHintNudge = () => {
+    if (swipeHintNudgeArmedOnce) return;
+    const hint = document.getElementById('mobileSidebarSwipeHint');
+    const container = document.querySelector('.app-container');
+    if (!hint || !container || !container.classList.contains('sidebar-collapsed')) return;
+    swipeHintNudgeArmedOnce = true;
+    hint.classList.add('swipe-hint-nudge');
+    hint.addEventListener('animationend', () => {
+        hint.classList.remove('swipe-hint-nudge');
+    }, { once: true });
 };
 // The swipe hint lives OUTSIDE the sidebar (as a sibling of aside.filters)
 // because the sidebar clips horizontal overflow while open — a tab poking
@@ -2095,6 +2119,7 @@ export function updateSwipeHintState() {
     if (!hint) return;
     const container = document.querySelector('.app-container');
     const collapsed = !container || container.classList.contains('sidebar-collapsed');
+    if (!collapsed) clearSwipeHintNudge();
     // Right-side sidebar: the off-canvas panel sits on the right, so you
     // swipe LEFT to pull it out and RIGHT to push it back.
     const isSidebarRight = document.body.classList.contains('sidebar-right');
@@ -2147,6 +2172,7 @@ if (mobileSidebarSwipeHint) {
         if (Date.now() - lastDragEndTime < 350) return;
         const container = document.querySelector('.app-container');
         if (!container) return;
+        clearSwipeHintNudge();
         const isCollapsed = container.classList.contains('sidebar-collapsed');
         container.classList.toggle('sidebar-collapsed', !isCollapsed);
         if (mobileSidebarBackdrop) mobileSidebarBackdrop.classList.toggle('active', isCollapsed);
@@ -2281,6 +2307,7 @@ if (mobileSidebarSwipeHint) {
             const wantsOpen = isSidebarRight() ? dx < 0 : dx > 0;
             if (wantsOpen === !drag.wasCollapsed) return;
             drag.active = true;
+            clearSwipeHintNudge();
             // Touch targets don't move mid-gesture, so the grab point's
             // location decides this once: inside the panel or outside it.
             drag.startedOnSidebar = !!e.target.closest('aside.filters');
@@ -2348,6 +2375,7 @@ if (mobileSidebarSwipeHint) {
 
         aside.classList.remove('dragging');
         aside.classList.remove('drag-pulling');
+        clearSwipeHintNudge();
         aside.style.removeProperty('transform');
         if (hint) hint.style.removeProperty('transform');
         if (mobileSidebarBackdrop) {
@@ -3831,19 +3859,59 @@ export const positionRailPopovers = () => {
     });
 };
 
-export const closeRailPopover = (groupId) => {
+const finalizeRailPopover = (groupId) => {
     const state = railPopoverState[groupId];
-    if (!state || !state.open) return;
+    if (!state) return;
+    if (state.openRafId) {
+        cancelAnimationFrame(state.openRafId);
+        state.openRafId = 0;
+    }
+    if (state.closeTimer) {
+        clearTimeout(state.closeTimer);
+        state.closeTimer = 0;
+    }
     const { popoverEl, placeholderEl, group, btn } = state;
+    if (btn) btn.classList.remove('rail-btn-active');
+    if (popoverEl) popoverEl.classList.remove('open');
+    if (placeholderEl && placeholderEl.parentNode) {
+        placeholderEl.parentNode.replaceChild(group, placeholderEl);
+    } else if (group && !group.isConnected) {
+        const aside = document.querySelector('aside.filters');
+        if (aside) aside.appendChild(group);
+    }
+    if (popoverEl && popoverEl.parentNode) {
+        popoverEl.parentNode.removeChild(popoverEl);
+    }
+    delete railPopoverState[groupId];
+};
+
+export const closeRailPopover = (groupId, immediate = false) => {
+    const state = railPopoverState[groupId];
+    if (!state) return;
+    if (immediate) {
+        finalizeRailPopover(groupId);
+        positionRailPopovers();
+        if (!Object.keys(railPopoverState).some(id => railPopoverState[id].open)) {
+            document.body.classList.remove('rail-popover-open');
+        }
+        return;
+    }
+    if (!state.open) return;
+    if (state.openRafId) {
+        cancelAnimationFrame(state.openRafId);
+        state.openRafId = 0;
+    }
+    if (state.closeTimer) {
+        clearTimeout(state.closeTimer);
+        state.closeTimer = 0;
+    }
+    const { popoverEl, btn } = state;
     popoverEl.classList.remove('open');
     if (btn) btn.classList.remove('rail-btn-active');
     state.open = false;
-    setTimeout(() => {
-        if (!state.open) {
-            if (placeholderEl && placeholderEl.parentNode) {
-                placeholderEl.parentNode.replaceChild(group, placeholderEl);
-            }
-            if (popoverEl.parentNode) popoverEl.parentNode.removeChild(popoverEl);
+    state.closeTimer = setTimeout(() => {
+        if (railPopoverState[groupId] === state && !state.open) {
+            finalizeRailPopover(groupId);
         }
     }, 200);
     positionRailPopovers();
@@ -3852,11 +3920,18 @@ export const closeRailPopover = (groupId) => {
     }
 };
 
-export const closeAllRailPopovers = () => {
-    Object.keys(railPopoverState).forEach(closeRailPopover);
+export const closeAllRailPopovers = (immediate = false) => {
+    Object.keys(railPopoverState).forEach((id) => closeRailPopover(id, immediate));
 };
 export const legacyCollapsedRail = document.getElementById('legacyCollapsedRail');
 export const openRailPopover = (btn, groupId) => {
+    // Synchronously finalize any previous (including mid-close) popover for this group
+    // before reparenting `group`, preventing stale 200ms close timers from stealing
+    // `group` out of the new popover or moving it into a detached popover node.
+    if (railPopoverState[groupId]) {
+        finalizeRailPopover(groupId);
+    }
+
     const group = document.getElementById(groupId);
     if (!group) return;
 
@@ -3876,11 +3951,14 @@ export const openRailPopover = (btn, groupId) => {
 
     group.open = true;
 
-    railPopoverState[groupId] = { popoverEl, placeholderEl, group, btn, open: true };
+    const state = { popoverEl, placeholderEl, group, btn, open: true, openRafId: 0, closeTimer: 0 };
+    railPopoverState[groupId] = state;
     btn.classList.add('rail-btn-active');
     document.body.classList.add('rail-popover-open');
     positionRailPopovers();
-    requestAnimationFrame(() => {
+    state.openRafId = requestAnimationFrame(() => {
+        state.openRafId = 0;
+        if (railPopoverState[groupId] !== state || !state.open) return;
         popoverEl.classList.add('open');
         positionRailPopovers();
     });
@@ -3914,7 +3992,7 @@ export const wireRailShortcut = (btn, groupId) => {
     });
 };
 export const applyLegacyLayout = (enabled) => {
-    closeAllRailPopovers();
+    closeAllRailPopovers(true);
     document.body.classList.toggle('legacy-layout', enabled);
     if (enabled || window.innerWidth <= 768) {
         scheduleHeaderVisual(null);

@@ -5579,8 +5579,11 @@ input:checked+.slider.url-slider .icon.list-icon {
     }
 
     /* Collapsed: gentle 3-repetition nudge to suggest the swipe gesture on initial load,
-       then stops cleanly at rest until page is refreshed. */
-    body.mobile-legacy-layout .sidebar-collapsed #mobileSidebarSwipeHint {
+       then stops cleanly at rest until page is refreshed. Opt-in via .swipe-hint-nudge
+       so closing the sidebar never attaches a delayed transform @keyframes animation in
+       the same flush as the 0.32s transform transition (which freezes the ear mid-screen
+       for the 1.2s animation-delay on Firefox/Gecko). */
+    body.mobile-legacy-layout .sidebar-collapsed #mobileSidebarSwipeHint.swipe-hint-nudge {
         animation: swipeHintNudge 2.6s ease-in-out 3;
         animation-delay: 1.2s;
         animation-fill-mode: forwards;
@@ -6518,8 +6521,8 @@ body.sidebar-right .rail-popover.open {
         transform: translateY(-50%) translateX(calc(-1 * var(--ear-open-offset, 330px)));
     }
 
-    /* Collapsed nudge: slides ear out to full width (0) for 3 cycles then stops at rest */
-    body.sidebar-right.mobile-legacy-layout .sidebar-collapsed #mobileSidebarSwipeHint {
+    /* Collapsed nudge: slides ear out to full width (0) for 3 cycles on initial load only */
+    body.sidebar-right.mobile-legacy-layout .sidebar-collapsed #mobileSidebarSwipeHint.swipe-hint-nudge {
         animation: swipeHintNudgeRight 2.6s ease-in-out 3;
         animation-delay: 1.2s;
         animation-fill-mode: forwards;

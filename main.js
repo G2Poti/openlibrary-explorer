@@ -65,6 +65,7 @@ import {
     legacyCollapsedRail, applyLegacyLayout, restoreHeaderElementsToTop, applyCompactHeader,
     syncRightGroupGap, scheduleRightGroupSync, applyOverlayedSidebar, mobileLayoutToggle,
     applyMobileLegacyLayout, syncMobileEarOffset, updateSwipeHintState, updateSwipeHintVisibility,
+    mobileSidebarSwipeHint,
     resetAllSettingsToDefault, cancelAllSmoothScrolls, syncSmoothScrollBodyClass,
     syncWheelListener,
     syncSchedulerControls, updateTelemetryPinState, toggleTelemetryHUD, syncTelemetryHUD,
@@ -1036,6 +1037,7 @@ if (mobileSidebarBackdrop) {
     mobileSidebarBackdrop.addEventListener('click', () => {
         const container = document.querySelector('.app-container');
         if (container) {
+            if (mobileSidebarSwipeHint) mobileSidebarSwipeHint.classList.remove('swipe-hint-nudge');
             container.classList.add('sidebar-collapsed');
             mobileSidebarBackdrop.classList.remove('active');
             if (typeof updateSwipeHintState === 'function') updateSwipeHintState();
@@ -1060,7 +1062,7 @@ const NON_OVERLAY_SLIDE_CLASSES = ['non-overlay-push-open', 'non-overlay-push-cl
 // → app-ui.js: mobileLegacyRevealTimeoutId (decl; hub imports it above)
 if (sidebarToggleBtn) {
     sidebarToggleBtn.addEventListener('click', () => {
-        closeAllRailPopovers();
+        closeAllRailPopovers(true);
         const container = document.querySelector('.app-container');
         if (container) {
             clearTimeout(sidebarExpandRevealTimeoutId);

@@ -1,6 +1,13 @@
 # Open Library Catalog - Project Changelog & Revision History
 
-## Version 1.9a - Firefox / Gecko Cover Loading Race Hotfix (Current)
+## Version 1.9b - Firefox Sidebar Ear Freeze & Rapid `F`/`S` Rail Popover Race Fixes (Current)
+
+- **Firefox Android Sidebar Ear Mid-Screen Freeze Fix (`style.css`, `app-ui.js`, `main.js`):** Made the initial-load `swipeHintNudge` / `swipeHintNudgeRight` ear animation strictly opt-in (`.swipe-hint-nudge`, armed once on initial collapsed mobile boot and cleared permanently on `animationend` or any drag/tap/backdrop/sidebar interaction). Previously, re-adding `.sidebar-collapsed` on close attached a `1.2s`-delayed `transform` `@keyframes` animation in the exact same style flush as the `0.32s` `transform` close transition, causing Gecko/Firefox to freeze `#mobileSidebarSwipeHint` at its mid-screen release position until the `1.2s` delay elapsed and then snap it back to the edge.
+- **Desktop Floating Filter/Sort Popover Spam & Vanishing Group Fix (`app-ui.js`, `main.js`):** Added synchronous `finalizeRailPopover()` cleanup (cancelling pending `openRafId` and `closeTimer`, restoring `#filterGroup`/`#sortGroup` to its `<aside>` placeholder, and removing the old `.rail-popover`) whenever a popover is reopened mid-close, and passed immediate finalization on layout switches, sidebar-side changes, and sidebar expansion (`closeAllRailPopovers(true)`). Fixes spamming `F` or `S` causing stale 200ms close timers to steal the group out of a newly opened popover (leaving an empty thin strip) or move `#filterGroup`/`#sortGroup` into a detached popover node (making it disappear from both the floating popover and the open sidebar).
+
+---
+
+## Version 1.9a - Firefox / Gecko Cover Loading Race Hotfix
 
 - **Firefox Android "All No Cover" Race Fix (`app-ui.js`, `book-features.js`, `storage-cache.js`):** Removed the initial `1×1` transparent `data:image/gif` `src` from pending cover `<img>` tags while keeping `alt=""` to prevent broken-image icons. On Gecko (Firefox), inline `data:` URI `load` events fire asynchronously on a later event-loop turn, racing `streamOneCover`'s `load` listener after `img.src` was swapped to the real cover URL and tripping the `naturalWidth <= 1 && naturalHeight <= 1` empty-placeholder guard across entire search batches (~75% of searches on Firefox Android).
 - **Defensive Load Guards & Shimmer Continuity (`storage-cache.js`, `style.css`):** Hardened `streamOneCover` and `loadOneCover` to ignore stale `data:image/gif` `load`/`error` events, guard the `1×1` placeholder check against `data:` URIs, and defer setting `img.alt = 'Cover Image'` until load completion. Extended the shimmer placeholder styles to match `img.cover-loading` alongside `img.cover-pending`.
